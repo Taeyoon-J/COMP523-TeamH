@@ -43,16 +43,72 @@ enum SyncStatus {
   FAILED
 }
 
+enum WorkspaceRole {
+  VIEWER
+  FACULTY
+  SCHEDULER
+  ADMIN
+}
+
+/// UNC school/department affiliation. This is not a multi-tenant data boundary.
+model WorkspaceUnit {
+  id        String @id @default(cuid())
+  name      String
+  school    String?
+  active    Boolean @default(true)
+  grants    EmailAccessGrant[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// Permissions are provisioned by an administrator and checked after identity verification.
+model EmailAccessGrant {
+  id               String @id @default(cuid())
+  email            String @unique
+  role             WorkspaceRole
+  unitId           String?
+  unit             WorkspaceUnit? @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  instructorId     String?
+  instructor       InstructorProfile? @relation(fields: [instructorId], references: [id], onDelete: Restrict)
+  active           Boolean @default(true)
+  provider         String?
+  providerSubject  String?
+  providerTenantId String?
+  firstSignedInAt  DateTime?
+  lastSignedInAt   DateTime?
+  createdBy        String
+  updatedBy        String
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@unique([provider, providerSubject, providerTenantId])
+}
+
+model AccessAudit {
+  id          String @id @default(cuid())
+  actorEmail  String
+  action      String
+  targetEmail String?
+  details     Json
+  createdAt   DateTime @default(now())
+}
+
 model Room {
   id               String            @id @default(cuid())
   name             String            @unique // e.g. "SN 014"
   building         String?
   category         String? // "Classroom", "Conference Room"
   capacity         Int
+  features         String[]          @default([])
+  location         String?
+  /// Fields confirmed by an administrator that external room syncs must preserve.
+  metadataOverrides String[]         @default([])
   /// The room's own Google Calendar (the department keeps one calendar per room).
   googleCalendarId String?           @unique
   meetings         Meeting[]
   reservations     RoomReservation[]
+  assignmentHistory AssignmentHistory[]
+  evaluations       RoomEvaluation[]
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
 }
@@ -62,15 +118,108 @@ model Course {
   term               String // e.g. "2026FA"
   code               String // e.g. "COMP 523"
   section            String // e.g. "001"
+  classNumber        String?
   title              String
   instructorName     String?
   instructorEmail    String?
+  instructor         InstructorProfile? @relation(fields: [instructorId], references: [id], onDelete: SetNull)
+  instructorId       String?
   expectedEnrollment Int
   meetings           Meeting[]
+  sourceIdentities   CourseSourceIdentity[]
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 
   @@unique([term, code, section])
+  @@unique([term, classNumber])
+}
+
+/// Stable section identities and historical reservation IDs from imported sources.
+model CourseSourceIdentity {
+  id          String @id @default(cuid())
+  course      Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  courseId    String
+  meeting     Meeting? @relation(fields: [meetingId], references: [id], onDelete: SetNull)
+  meetingId   String?
+  system      ExternalSystem
+  externalId  String
+  term        String
+  classNumber String?
+  code        String
+  section     String
+
+  @@unique([system, externalId])
+  @@index([term, classNumber])
+}
+
+/// Explicit administrator-maintained preferences, independent of observed history.
+model InstructorProfile {
+  id                String @id @default(cuid())
+  name              String
+  email             String? @unique
+  preferredRoomIds  String[] @default([])
+  preferredBuilding String?
+  requiredFeatures  String[] @default([])
+  notes             String?
+  /// A confirmed affiliation date, never inferred from email or first login.
+  uncStartDate      DateTime? @db.Date
+  affiliationSource String?
+  affiliationConfirmedAt DateTime?
+  affiliationConfirmedBy String?
+  courses           Course[]
+  history           AssignmentHistory[]
+  accessGrants      EmailAccessGrant[]
+  roomEvaluations   RoomEvaluation[]
+}
+
+model AssignmentHistory {
+  id                  String @id @default(cuid())
+  instructor          InstructorProfile @relation(fields: [instructorId], references: [id], onDelete: Restrict)
+  instructorId        String
+  term                String
+  classNumber         String?
+  identityKey         String?
+  courseLabel         String
+  /// Cross-term teaching identity; Class Number remains scoped to its own term.
+  courseCode          String?
+  courseTopic         String?
+  evidenceSource      String?
+  verified            Boolean @default(false)
+  verifiedBy          String?
+  verifiedAt          DateTime?
+  room                Room @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  roomId              String
+  preferenceSatisfied Boolean?
+  recordedAt          DateTime @default(now())
+
+  @@index([instructorId, term])
+  @@unique([instructorId, term, identityKey])
+}
+
+/// Dated observations and append-only corrections, separate from booking history.
+model RoomEvaluation {
+  id            String @id @default(cuid())
+  roomId        String
+  room          Room @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  instructorId  String?
+  instructor    InstructorProfile? @relation(fields: [instructorId], references: [id], onDelete: Restrict)
+  term          String?
+  observedOn    DateTime @db.Date
+  overall       Int
+  equipment     Int?
+  acoustics     Int?
+  layout        Int?
+  accessibility Int?
+  comment       String?
+  source        String
+  confirmed     Boolean @default(false)
+  recordedBy    String
+  createdAt     DateTime @default(now())
+  supersedesId  String? @unique
+  supersedes    RoomEvaluation? @relation("RoomEvaluationCorrections", fields: [supersedesId], references: [id], onDelete: Restrict)
+  supersededBy  RoomEvaluation? @relation("RoomEvaluationCorrections")
+
+  @@index([roomId, observedOn])
 }
 
 /// One recurring meeting pattern of a course (e.g. MWF 9:05-9:55 in SN 014).
@@ -86,11 +235,15 @@ model Meeting {
   endMinute     Int
   startDate     DateTime    @db.Date
   endDate       DateTime    @db.Date
+  /// Nonempty exact dates from the source; empty means a legacy weekly pattern.
+  meetingDates  String[]    @default([])
+  excludedDates String[]    @default([])
   source        DataSource  @default(LOCAL)
   externalId    String?     @unique // reservation ID in 25Live, if imported
   googleEventId String? // recurring event ID on the department Google Calendar
   lastSyncedAt  DateTime?
   changes       ChangeLog[]
+  sourceIdentities CourseSourceIdentity[]
   createdAt     DateTime    @default(now())
   updatedAt     DateTime    @updatedAt
 
@@ -149,4 +302,51 @@ model SyncRun {
   message    String?
   startedAt  DateTime       @default(now())
   finishedAt DateTime?
+}
+
+/// Published historical observations; independent of current bookings and instructor preferences.
+enum HistoricalEvidenceKind {
+  published_course_schedule
+  historical_planning_draft
+}
+
+enum HistoricalEvidenceReviewStatus {
+  PENDING
+  CONFIRMED
+  REJECTED
+}
+
+model HistoricalCourseEvidence {
+  id                       String @id
+  term                     String
+  courseCode               String?
+  courseAliases            String[] @default([])
+  courseCodeRaw            String?
+  section                  String
+  classNumber              String?
+  title                    String
+  instructorName           String?
+  instructorNameNormalized String?
+  roomRaw                  String?
+  roomName                 String?
+  scheduleRaw              String?
+  notes                    String?
+  evidenceKind             HistoricalEvidenceKind
+  reviewStatus             HistoricalEvidenceReviewStatus @default(PENDING)
+  sourceName               String
+  sourceUrl                String
+  sourceHash               String
+  sourceRow                Int
+  retrievedAt              DateTime
+  rawEvidence              Json
+  importedBy               String
+  importedAt               DateTime @default(now())
+  reviewedBy               String?
+  reviewedAt               DateTime?
+  reviewNote               String?
+
+  @@unique([sourceUrl, sourceHash, sourceRow])
+  @@index([term, courseCode])
+  @@index([instructorNameNormalized, term])
+  @@index([reviewStatus])
 }

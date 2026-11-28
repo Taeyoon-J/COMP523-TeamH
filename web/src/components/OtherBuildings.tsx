@@ -1,9 +1,14 @@
 "use client";
 
 import { useState } from "react";
+import dynamic from "next/dynamic";
 import type { OtherBuildingCourse } from "@/integrations/twentyfive-live/export-file";
 import { formatMinute, parseDayPattern, parseTime } from "@/lib/scheduling";
-import ScheduleCalendar, { type CalendarItem } from "./ScheduleCalendar";
+import type { CalendarItem } from "./ScheduleCalendar";
+
+const ScheduleCalendar = dynamic(() => import("./ScheduleCalendar"), {
+  loading: () => <div className="calendar-loading" role="status">Loading week calendar…</div>,
+});
 
 /** "2026-08-18" -> "Aug 18" */
 const shortDate = (iso: string) => new Date(`${iso}T00:00:00Z`).toLocaleDateString("en-US", { timeZone: "UTC", month: "short", day: "numeric" });
@@ -26,7 +31,7 @@ export default function OtherBuildings({
     <div className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-sm text-zinc-500">
-          CS classes held outside Sitterson and Brooks, from the 25Live export. Shown for reference; they aren&apos;t checked for conflicts.
+          The 25Live export lists these CS classes outside Sitterson and Brooks. Use this view as a course reference.
         </p>
         <div role="group" aria-label="Other buildings view" className="inline-flex overflow-hidden rounded border border-zinc-300 text-sm">
           {(
@@ -50,7 +55,7 @@ export default function OtherBuildings({
       {view === "calendar" ? (
         <ScheduleCalendar items={items} initialDate={initialDate} />
       ) : (
-        <table className="w-full text-left text-sm">
+        <table className="course-table">
           <thead className="border-b text-zinc-500">
             <tr>
               <th className="py-2">Course</th>
@@ -65,7 +70,7 @@ export default function OtherBuildings({
           </thead>
           <tbody>
             {courses.map((c) => (
-              <tr key={`${c.code}-${c.section}-${c.room}-${c.startTime}`} className="border-b">
+              <tr key={`${c.code}-${c.section}-${c.room}-${c.startTime}-${c.endTime}-${c.startDate}`} className="border-b">
                 <td className="whitespace-nowrap py-2 pr-2 font-medium">{c.code}-{c.section}</td>
                 <td>{c.title}</td>
                 <td className="whitespace-nowrap pr-2">{parseDayPattern(c.days).join(" ")}</td>

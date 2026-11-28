@@ -75,6 +75,9 @@ export interface ExportData {
 }
 
 export interface OtherBuildingCourse {
+  term: string;
+  classNumber: string;
+  combinedSections: { classNumber: string; code: string; section: string }[];
   code: string; // "COMP 110"
   section: string;
   title: string;
@@ -85,6 +88,7 @@ export interface OtherBuildingCourse {
   endTime: string;
   startDate: string;
   endDate: string;
+  meetingDates: string[];
   expectedEnrollment: number;
 }
 
@@ -97,10 +101,11 @@ interface SectionGroup {
 /** Combined sections (same room, times, and dates, all tagged as combined) folded into one weekly meeting. */
 function foldSections(groups: Iterable<SectionGroup>) {
   const merged = new Map<string, { row: ExportRow; room: string; dates: string[]; partners: ExportRow[] }>();
-  for (const { row, room, dates } of groups) {
+  for (const { row, room, dates } of [...groups].sort((a, b) => a.row.name.localeCompare(b.row.name))) {
     const sorted = [...dates].sort();
-    const tagged = SECTION.exec(row.name)![4];
-    const key = tagged ? [room, row.start, row.end, sorted.join()].join("|") : `solo|${row.name}|${room}|${row.start}`;
+    const match = SECTION.exec(row.name)!;
+    const tagged = match[4];
+    const key = tagged ? [match[6], tagged, room, row.start, row.end, sorted.join()].join("|") : `solo|${row.name}|${room}|${row.start}|${row.end}`;
     const existing = merged.get(key);
     if (existing) existing.partners.push(row);
     else merged.set(key, { row, room, dates: sorted, partners: [] });
@@ -111,18 +116,19 @@ function foldSections(groups: Iterable<SectionGroup>) {
       .sort((a, b) => DAY_LETTERS.indexOf(a) - DAY_LETTERS.indexOf(b))
       .join("");
     const others = partners.map((p) => SECTION.exec(p.name)!).map((m) => `${m[1]} ${m[2]}.${m[3]}`);
+    const combinedSections = partners.map((p) => SECTION.exec(p.name)!).map((m) => ({ classNumber: m[5], code: `${m[1]} ${m[2]}`, section: m[3] }));
     // Combined sections each carry the shared total, so take the largest rather than adding them up.
     const headCount = Math.max(...[row, ...partners].map((r) => Number(r.expected) || Number(r.registered) || 0));
     const title = titleCase(row.title) + (others.length ? ` (combined with ${others.join(", ")})` : "");
-    return { row, room, dates, subject, catalog, section, classNumber, term, days, others, headCount, title };
+    return { row, room, dates, subject, catalog, section, classNumber, term, days, others, combinedSections, headCount, title };
   });
 }
 
 /** Reads the export. `rooms` are the room names we schedule (config/rooms.json). */
 export function readExport(csv: string, rooms: string[]): ExportData {
-  const [header, ...lines] = parseCsv(csv.replace(/^﻿/, ""));
+  const [header = [], ...lines] = parseCsv(csv.replace(/^﻿/, ""));
   const index = Object.fromEntries(Object.entries(COLUMNS).map(([key, column]) => [key, header.indexOf(column)])) as Record<keyof typeof COLUMNS, number>;
-  const missing = Object.entries(index).filter(([, i]) => i < 0).map(([key]) => COLUMNS[key as keyof typeof COLUMNS]);
+  const missing = Object.entries(index).filter(([key, i]) => key !== "formalName" && i < 0).map(([key]) => COLUMNS[key as keyof typeof COLUMNS]);
   if (missing.length) throw new Error(`The 25Live export is missing columns: ${missing.join(", ")}.`);
   const rows: ExportRow[] = lines.map((cells) => Object.fromEntries(Object.entries(index).map(([key, i]) => [key, (cells[i] ?? "").trim()])) as ExportRow);
 
@@ -146,7 +152,8 @@ export function readExport(csv: string, rooms: string[]): ExportData {
       // "SN-" is Sitterson and Brooks; a class in any other building goes on the separate list.
       if (SECTION.test(row.name) && !row.location.startsWith("SN-")) {
         const key = [row.name, row.location, row.start, row.end].join("|");
-        const group = otherBuildingGroups.get(key) ?? { row, room: row.location, dates: new Set<string>() };
+        const group = otherBuildingGroups.get(key) ?? { row: { ...row }, room: row.location, dates: new Set<string>() };
+        group.row.expected = String(Math.max(Number(group.row.expected) || Number(group.row.registered) || 0, Number(row.expected) || Number(row.registered) || 0));
         group.dates.add(isoDate(row.day));
         otherBuildingGroups.set(key, group);
       }
@@ -157,7 +164,8 @@ export function readExport(csv: string, rooms: string[]): ExportData {
 
     if (SECTION.test(row.name)) {
       const key = [row.name, room, row.start, row.end].join("|");
-      const group = courseGroups.get(key) ?? { row, room, dates: new Set<string>() };
+      const group = courseGroups.get(key) ?? { row: { ...row }, room, dates: new Set<string>() };
+      group.row.expected = String(Math.max(Number(group.row.expected) || Number(group.row.registered) || 0, Number(row.expected) || Number(row.registered) || 0));
       group.dates.add(date);
       courseGroups.set(key, group);
       continue;
@@ -201,26 +209,35 @@ export function readExport(csv: string, rooms: string[]): ExportData {
 
   const reservationsOut: TwentyFiveLiveReservation[] = [];
   const mergeNotes: string[] = [];
-  for (const { row, room, dates, subject, catalog, section, classNumber, term, days, others, headCount, title } of foldSections(courseGroups.values())) {
+  for (const { row, room, dates, subject, catalog, section, classNumber, term, days, others, combinedSections, headCount, title } of foldSections(courseGroups.values())) {
     if (others.length) mergeNotes.push(`${subject} ${catalog}.${section} with ${others.join(", ")} in ${room}`);
     reservationsOut.push({
-      reservation_id: `25live:${classNumber}:${room}:${to24h(row.start).replace(":", "")}`,
+      reservation_id: `25live:${termName(term)}:${classNumber}:${room}:${to24h(row.start).replace(":", "")}:${to24h(row.end).replace(":", "")}`,
       event_name: row.name,
       term_code: termName(term),
       subject,
       catalog_number: catalog,
       section,
+      class_number: classNumber,
+      combined_sections: combinedSections.map((s) => {
+        const [subject, catalog_number] = s.code.split(" ");
+        return { class_number: s.classNumber, subject, catalog_number, section: s.section };
+      }),
       title,
       expected_head_count: headCount,
       space_id: spaceIds.get(room)!,
       meeting_pattern: { days, start_time: to24h(row.start), end_time: to24h(row.end) },
       start_date: dates[0],
       end_date: dates[dates.length - 1],
+      meeting_dates: dates,
     });
   }
 
   const otherBuildingCourses: OtherBuildingCourse[] = foldSections(otherBuildingGroups.values())
-    .map(({ row, room, dates, subject, catalog, section, days, headCount, title }) => ({
+    .map(({ row, room, dates, subject, catalog, section, classNumber, term, combinedSections, days, headCount, title }) => ({
+      term: termName(term),
+      classNumber,
+      combinedSections,
       code: `${subject} ${catalog}`,
       section,
       title,
@@ -232,6 +249,7 @@ export function readExport(csv: string, rooms: string[]): ExportData {
       endTime: to24h(row.end),
       startDate: dates[0],
       endDate: dates[dates.length - 1],
+      meetingDates: dates,
       expectedEnrollment: headCount,
     }))
     .sort((a, b) => a.code.localeCompare(b.code, "en", { numeric: true }) || a.section.localeCompare(b.section));
@@ -282,7 +300,12 @@ export function exportFileClient(file: string, rooms: string[]): TwentyFiveLiveC
 function isoDate(day: string): string {
   const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(day);
   if (!m) throw new Error(`Can't read date "${day}" in the 25Live export.`);
-  return `${m[3]}-${m[1].padStart(2, "0")}-${m[2].padStart(2, "0")}`;
+  const iso = `${m[3]}-${m[1].padStart(2, "0")}-${m[2].padStart(2, "0")}`;
+  const parsed = new Date(`${iso}T00:00:00Z`);
+  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== iso) {
+    throw new Error(`Invalid calendar date "${day}" in the 25Live export.`);
+  }
+  return iso;
 }
 
 /** "9:05 AM" -> "09:05", "3:30 PM" -> "15:30" */
@@ -293,10 +316,10 @@ function to24h(time: string): string {
   return `${String(hour).padStart(2, "0")}:${m[2]}`;
 }
 
-/** UNC term codes: "2269" is Fall 2026 (2 + year + term digit). Other terms keep their code for now. */
+/** UNC source terms: final 2 = spring, 9 = fall. Separate summer sessions retain raw identities. */
 function termName(code: string): string {
-  const m = /^2(\d{2})9$/.exec(code);
-  return m ? `20${m[1]}FA` : code;
+  const m = /^2(\d{2})([29])$/.exec(code);
+  return m ? `20${m[1]}${m[2] === "2" ? "SP" : "FA"}` : code;
 }
 
 /** 25Live titles are upper case: "READING AND RESEARCH" -> "Reading and Research". */
