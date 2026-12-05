@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import "./liquid-glass.css";
 
 export const metadata: Metadata = {
   title: "UNC CS Classroom Scheduling",
@@ -10,6 +11,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html
       lang="en"
+      data-appearance="dark"
       className="h-full antialiased"
     >
       {/* Browser tools (e.g. Playwright codegen's data-pw-cursor) add attributes to <body> before React hydrates. */}

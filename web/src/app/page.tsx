@@ -1,4 +1,5 @@
 import { devAdmin, requireWorkspaceAccess, signIn, signOut, workspaceSignInProviders } from "@/auth";
+import Link from "next/link";
 import type { CalendarItem } from "@/components/ScheduleCalendar";
 import ScheduleExplorer from "@/components/ScheduleExplorer";
 import SemesterPlanner from "@/components/SemesterPlanner";
@@ -13,13 +14,28 @@ import AdminAccessPanel from "@/components/AdminAccessPanel";
 import RoomEvaluationPanel from "@/components/RoomEvaluationPanel";
 import FacultyAccountPanel from "@/components/FacultyAccountPanel";
 import HistoryWorkspace from "@/components/HistoryWorkspace";
+import { DemoAccountMenu, DemoAccountPicker } from "@/components/DemoAccounts";
+import { demoAccountsEnabled } from "@/lib/demo-accounts";
 import { getTwentyFiveLiveClient, twentyFiveLiveMode } from "@/integrations/twentyfive-live";
 import type { OtherBuildingCourse } from "@/integrations/twentyfive-live/export-file";
 import { getSchedule } from "@/lib/schedule-data";
 import { seriesId } from "@/lib/sheet-rows";
+import { departmentTableProvenance } from "@/lib/source-provenance";
 import { formatDays, formatMinute, formatTimeRange, parseDayPattern, parseTime } from "@/lib/scheduling";
 
 export const dynamic = "force-dynamic";
+
+function tableSourceRows(value: unknown) {
+  const source = departmentTableProvenance(value);
+  if (!source) return [];
+  const rows = source.sourceRowNumbers.slice(0, 12).join(", ");
+  const more = source.sourceRowNumbers.length > 12 ? ` (+${source.sourceRowNumbers.length - 12} more)` : "";
+  return [
+    { label: "Original CSV", value: `${source.filename} · rows ${rows}${more}` },
+    { label: "Imported at", value: source.importedAt },
+    { label: "Source digest", value: source.digest },
+  ];
+}
 
 /** "Every week" searches check from today through the last date we have data for. */
 function searchRange(items: CalendarItem[]): { from: string; to: string } {
@@ -43,13 +59,25 @@ async function otherBuildingCourses(): Promise<OtherBuildingCourse[]> {
 export default async function Home() {
   const access = await requireWorkspaceAccess();
   if (!access) {
+    if (demoAccountsEnabled()) return <DemoAccountPicker/>;
     const providers = workspaceSignInProviders();
-    return <main className="workspace-sign-in"><section className="view-panel"><p className="sign-in-brand">ScheduleSync</p><h1>University sign-in</h1><p>Use your approved UNC account. A workspace administrator assigns your department and permissions.</p>{providers.length ? <div className="sign-in-actions">{providers.map((provider) => <form key={provider.id} action={async () => { "use server"; await signIn(provider.id); }}><button className="ui-button ui-button-primary">{provider.label}</button></form>)}</div> : <p className="notice notice-warning">University sign-in is not configured on this host. Ask the workspace administrator to configure an approved provider.</p>}<p className="evidence-note">An email domain alone does not grant access. If you already signed in, ask an administrator to check your permission record.</p><form action={async () => { "use server"; await signOut(); }}><button className="ui-button ui-button-subtle">Use another account</button></form></section></main>;
+    return <main className="workspace-sign-in"><section className="view-panel">
+      <p className="sign-in-brand">ScheduleSync</p><h1>University sign-in</h1>
+      <p>Use your approved UNC account. A workspace administrator assigns your department and permissions.</p>
+      {providers.length ? <div className="sign-in-actions">{providers.map((provider) => provider.id === "unc-saml"
+        ? <form key={provider.id} action="/api/auth/unc-saml/login" method="post"><button className="ui-button ui-button-primary">{provider.label}</button></form>
+        : <form key={provider.id} action={async () => { "use server"; await signIn(provider.id); }}><button className="ui-button ui-button-primary">{provider.label}</button></form>)}</div>
+        : <p className="notice notice-warning">University sign-in is not configured on this host. Ask the workspace administrator to configure an approved provider.</p>}
+      <p className="evidence-note">An email domain alone does not grant access. If you already signed in, ask an administrator to check your permission record.</p>
+      <form action={async () => { "use server"; await signOut(); }}><button className="ui-button ui-button-subtle">Use another account</button></form>
+    </section></main>;
   }
   const schedule = await getSchedule();
-  const { rooms, meetings, reservations, conflicts, conflictGroups, capacityIssues, lastSyncs } = schedule;
+  const { rooms, meetings, reservations, conflicts, conflictGroups, capacityIssues, calendarMismatches, lastSyncs } = schedule;
   const dev = devAdmin();
   const canEdit = access.role === "ADMIN" || access.role === "SCHEDULER";
+  const canUseAgent = canEdit || access.role === "FACULTY";
+  const canBook = canEdit || access.role === "FACULTY";
   const canManageAccess = access.role === "ADMIN";
   const elsewhere = canEdit ? await otherBuildingCourses() : [];
 
@@ -99,7 +127,8 @@ export default async function Home() {
           { label: "Instructor", value: m.course.instructorName ?? "—" },
           { label: "Course identity", value: `${m.course.term} · Class Number ${m.course.classNumber ?? "unrecorded"}` },
           ...(m.meetingDates.length ? [{ label: "Recorded dates", value: `${m.meetingDates.length} exact occurrences` }] : []),
-          { label: "Source", value: m.source === "LOCAL" ? "Edited here" : m.source === "TWENTYFIVE_LIVE" ? "25Live" : "Google Calendar" },
+          { label: "Source", value: m.source === "LOCAL" ? "Edited here" : m.source === "TWENTYFIVE_LIVE" ? "25Live export" : m.source === "DEPARTMENT_TABLE" ? "Department table snapshot" : "Google Calendar" },
+          ...tableSourceRows(m.sourceImport),
           { label: "Last synced", value: synced(m.lastSyncedAt) },
         ],
         problems: problems(m.id),
@@ -113,6 +142,7 @@ export default async function Home() {
         source: m.source,
         seriesKey: m.id,
         enrollment: m.course.expectedEnrollment,
+        canManage: canEdit,
       },
     })),
     ...reservations.map((r) => {
@@ -137,7 +167,8 @@ export default async function Home() {
             ...(oneDay ? [] : [{ label: "Dates", value: `${day(r.startDate)} – ${day(r.endDate)}` }]),
             { label: "Room", value: `${r.room.name} (${r.room.capacity} seats)` },
             { label: "Booked by", value: r.organizer ?? r.createdBy ?? "—" },
-            { label: "Source", value: r.source === "LOCAL" ? "Booked in this app" : r.source === "TWENTYFIVE_LIVE" ? "25Live" : "Google Calendar" },
+            { label: "Source", value: r.source === "LOCAL" ? "Booked in this app" : r.source === "TWENTYFIVE_LIVE" ? "25Live export" : r.source === "DEPARTMENT_TABLE" ? "Department table snapshot" : "Google Calendar" },
+            ...tableSourceRows(r.sourceImport),
             { label: "Last synced", value: synced(r.lastSyncedAt) },
           ],
           problems: problems(r.id),
@@ -151,12 +182,13 @@ export default async function Home() {
           source: r.source,
           seriesKey: `${r.roomId}|${seriesId(r.externalId)}`,
           enrollment: null,
+          canManage: canEdit || (access.role === "FACULTY" && r.source === "LOCAL" && r.createdBy?.trim().toLowerCase() === access.email.trim().toLowerCase()),
         },
       };
     }),
   ];
 
-  const account = dev ? (
+  const account = demoAccountsEnabled() ? <DemoAccountMenu role={access.role} email={access.email}/> : dev ? (
     <span className="account-pill"><span className="account-avatar" aria-hidden="true">D</span><span>Demo administrator</span></span>
   ) : access ? (
     <form className="account-form" action={async () => { "use server"; await signOut(); }}>
@@ -219,30 +251,36 @@ export default async function Home() {
       courseCount={meetings.length}
       unassignedCount={meetings.filter((meeting) => !meeting.roomId).length}
       demo={liveMode === "mock" && googleMode === "mock"}
+      canPlan={canEdit}
+      canUseAgent={canUseAgent}
+      role={access.role}
       sources={<details className="source-details"><summary>Data sources</summary><div>
         <p><strong>25Live:</strong> {liveMode === "file" ? "ITS export snapshot" : liveMode === "live" ? "Live adapter unavailable" : liveMode}.</p>
         <p><strong>Google Calendar:</strong> {googleMode}.</p>
+        <p><strong>Department CSV:</strong> {lastSynced("DEPARTMENT_TABLE")}.</p>
         <p>Recorded sync: 25Live {lastSynced("TWENTYFIVE_LIVE")}; Google {lastSynced("GOOGLE_CALENDAR")}.</p>
         <p>Sync times do not confirm current availability or full-semester coverage.</p>
       </div></details>}
       calendar={<section className="calendar-panel" aria-label="Room schedule">
         <ScheduleExplorer
           canEdit={canEdit}
+          canBook={canBook}
           conflictGroups={conflictGroups}
           capacityIssues={capacityIssues.map((c) => ({ meetingId: c.meetingId, label: c.label, roomName: c.roomName, capacity: c.capacity, expectedEnrollment: c.expectedEnrollment }))}
+          calendarMismatches={calendarMismatches}
           rooms={rooms.map((r) => ({ id: r.id, name: r.name, capacity: r.capacity, category: r.category }))}
           items={items}
           range={searchRange(items)}
         />
       </section>}
-      semester={<SemesterPlanner canEdit={canEdit} />}
-      assistant={<AgentAssistant canEdit={canEdit} />}
-      courses={<>{canEdit && <HistoryWorkspace canEdit={canEdit}/>}{canEdit && <AnnualCsvImportPanel initialYear={Number(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", year: "numeric" }).format(new Date()))}/>}{canManageAccess && <AdminAccessPanel/>}{(access.role === "FACULTY" || (canEdit && access.instructorId)) && <FacultyAccountPanel/>}{canEdit && <SchedulingRecords/>}{(canEdit || (access.role === "FACULTY" && access.instructorId)) && <RoomEvaluationPanel canConfirm={canEdit}/>}<TableTabs tabs={[
+      semester={canEdit ? <><div className="term-planner-entry"><div><h2>Term planner</h2><p>Edit sections, compare 25Live and review calendar updates.</p></div><Link href="/planner" className="ui-button ui-button-primary">Open term planner</Link></div><details className="batch-planning-details"><summary>Batch room proposals</summary><SemesterPlanner canEdit={canEdit}/></details></> : null}
+      assistant={canUseAgent ? <AgentAssistant canEdit={canEdit} canUseAgent={canUseAgent} canPlan={canEdit}/> : null}
+      courses={access.role === "VIEWER" ? null : <>{canEdit && <HistoryWorkspace canEdit={canEdit}/>}{canEdit && <AnnualCsvImportPanel initialYear={Number(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", year: "numeric" }).format(new Date()))}/>}{canManageAccess && <AdminAccessPanel/>}{(access.role === "FACULTY" || (canEdit && access.instructorId)) && <FacultyAccountPanel/>}{canEdit && <SchedulingRecords/>}{(canEdit || (access.role === "FACULTY" && access.instructorId)) && <RoomEvaluationPanel canConfirm={canEdit}/>} {canEdit && <TableTabs tabs={[
         { id: "cs-rooms", label: `CS rooms (${meetings.length})`, content: <section className="course-panel view-panel"><div className="panel-heading"><h2>Loaded course meetings</h2><p>Review room assignments, enrollment and source data.</p></div>
         {meetings.length ? <div className="course-table-scroll"><table className="course-table">
           <thead><tr><th scope="col">Course</th><th scope="col">Title</th><th scope="col">Days</th><th scope="col">Time</th><th scope="col">Room</th><th scope="col">Enrollment / seats</th><th scope="col">Source</th></tr></thead>
           <tbody>{meetings.map((m) => <tr key={m.id} className={problemIds.has(m.id) ? "needs-review" : ""}>
-            <td className="course-code">{m.course.code}-{m.course.section}<span className="mt-1 block text-xs font-normal text-[#617583]">{m.course.term}<br/>Class Number: {m.course.classNumber ?? "unrecorded"}</span></td><td>{m.course.title}</td><td>{formatDays(m.days)}</td><td className="whitespace-nowrap">{formatMinute(m.startMinute)}–{formatMinute(m.endMinute)}</td><td>{m.room?.name ?? <span className="unassigned-label">Needs a room</span>}</td><td>{m.course.expectedEnrollment} / {m.room?.capacity ?? "—"}</td><td><span className="table-source">{m.source === "LOCAL" ? "Edited here" : m.source === "TWENTYFIVE_LIVE" ? "25Live" : "Google Calendar"}</span></td>
+            <td className="course-code">{m.course.code}-{m.course.section}<span className="mt-1 block text-xs font-normal text-[#617583]">{m.course.term}<br/>Class Number: {m.course.classNumber ?? "unrecorded"}</span></td><td>{m.course.title}</td><td>{formatDays(m.days)}</td><td className="whitespace-nowrap">{formatMinute(m.startMinute)}–{formatMinute(m.endMinute)}</td><td>{m.room?.name ?? <span className="unassigned-label">Needs a room</span>}</td><td>{m.course.expectedEnrollment} / {m.room?.capacity ?? "—"}</td><td><span className="table-source">{m.source === "LOCAL" ? "Edited here" : m.source === "TWENTYFIVE_LIVE" ? "25Live export" : m.source === "DEPARTMENT_TABLE" ? "Department table snapshot" : "Google Calendar"}</span></td>
           </tr>)}</tbody>
         </table></div> : <p className="empty-message">No course meetings are loaded. Import approved course data before planning.</p>}
       </section> },
@@ -253,7 +291,7 @@ export default async function Home() {
             <OtherBuildings courses={elsewhere} items={elsewhereItems} initialDate={elsewhereStart} />
           </section>,
         }] : []),
-      ]} /></>}
+      ]} />}</>}
     />
   );
 }

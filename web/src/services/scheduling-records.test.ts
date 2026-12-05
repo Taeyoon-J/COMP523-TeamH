@@ -12,6 +12,14 @@ import { changeSchedulingRecord, searchCourses, summarizeRooms } from "./schedul
 beforeEach(() => { vi.clearAllMocks(); });
 
 describe("scheduling records", () => {
+  it("stores explicit advisory time windows while rejecting invalid or ranked windows", async () => {
+    db.room.count.mockResolvedValue(0);
+    const body = { kind: "instructor", name: "Alex Exampleton", preferredRoomIds: [], requiredFeatures: [], preferredTimeWindows: [{ days: ["FRI"], startMinute: 600, endMinute: 720 }] };
+    await changeSchedulingRecord(body, "scheduler@unc.edu");
+    expect(db.instructorProfile.create).toHaveBeenCalledWith({ data: expect.objectContaining({ preferredTimeWindows: body.preferredTimeWindows }) });
+    await expect(changeSchedulingRecord({ ...body, preferredTimeWindows: [{ days: ["FRI"], startMinute: 700, endMinute: 600 }] })).rejects.toMatchObject({ status: 400 });
+    await expect(changeSchedulingRecord({ ...body, preferredTimeWindows: [{ ...body.preferredTimeWindows[0], seniority: true }] })).rejects.toMatchObject({ status: 400 });
+  });
   it("rejects unrecorded preference rooms before persisting a profile", async () => {
     db.room.count.mockResolvedValue(0);
     await expect(changeSchedulingRecord({ kind: "instructor", name: "Fictional instructor", preferredRoomIds: ["missing"], requiredFeatures: [] })).rejects.toMatchObject({ status: 400 });
@@ -54,6 +62,13 @@ describe("scheduling records", () => {
     expect(JSON.stringify(filter.where)).not.toContain("contains");
     expect(filter.where.OR).toContainEqual(expect.objectContaining({ sourceIdentities: expect.any(Object) }));
     expect(result).toMatchObject({ query: "00123", term: "2026FA", courses: [], total: 0 });
+  });
+  it("returns bounded department table provenance through the manual Agent search path", async () => {
+    const sourceImport={kind:'department_table',filename:'department.csv',digest:'a'.repeat(64),sourceRowNumbers:[2,4],importedAt:'2026-12-02T15:00:00Z',rawRows:'must not reach Agent'};
+    db.course.findMany.mockResolvedValue([{id:'course',term:'2026FA',classNumber:'00123',code:'COMP 790',section:'901',title:'Fictional topic',instructor:null,instructorName:null,instructorId:null,expectedEnrollment:20,sourceIdentities:[],meetings:[{room:null,days:['MON'],startMinute:540,endMinute:590,startDate:new Date('2026-11-02'),endDate:new Date('2026-11-02'),source:'DEPARTMENT_TABLE',meetingDates:['2026-11-02'],sourceImport}]}]);
+    const result=await searchCourses('00123','2026FA');
+    expect(result.courses[0].meetings[0]).toMatchObject({source:'DEPARTMENT_TABLE',sourceImport:{kind:'department_table',filename:'department.csv',sourceRowNumbers:[2,4]}});
+    expect(JSON.stringify(result)).not.toContain('must not reach Agent');
   });
   it("recognizes compact course code and explicit section without merging sections", async () => {
     db.course.findMany.mockResolvedValue([]);

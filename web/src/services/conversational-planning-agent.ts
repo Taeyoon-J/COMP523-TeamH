@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { agentToolAllowed } from "@/lib/agent-capabilities";
 import { compactRoomAvailability, RoomAvailabilityQuerySchema, type RoomAvailabilityEvidence, type RoomAvailabilityQuery } from "@/lib/room-availability";
 import { formatAvailabilityAnswer, matchesRoomSchedule, ROOM_AVAILABILITY_TOOL, ROOM_AVAILABILITY_TOOL_NAME, roomScheduleClarification, type GroundedRoomSchedule } from "./availability-agent-tools";
 import { isHistorySpecialCourse, normalizeHistoryCourseCode } from "@/lib/course-history-identity";
@@ -16,9 +17,18 @@ import type { SemesterPreview } from "./semester-planning";
 import { ServiceError } from "./errors";
 import type { AgentCatalogErrorCode } from "./agent-catalog";
 import type { TeachingHistoryResult } from "./teaching-history";
+import type { DepartmentTableProvenance } from "@/lib/source-provenance";
 
 type ResponseLanguage = "en" | "zh";
 const copy = (language: ResponseLanguage, en: string, zh: string) => language === "zh" ? zh : en;
+/** Only this server-known argument error may receive one bounded model correction. */
+class UnresolvedInstructorReference extends ServiceError {
+  constructor(message: string) { super(message, 502); }
+}
+/** Observed provider mistake: an otherwise valid historical lookup uses an invalid cutoff. */
+class InvalidHistoricalCutoff extends ServiceError {
+  constructor(message: string) { super(message, 502); }
+}
 
 /** A quoted course title is data, not a language preference. Code-only choices inherit the user's last question. */
 export function responseLanguage(body: PlanningAssistantInput): ResponseLanguage {
@@ -62,7 +72,7 @@ const text = (value: string, max = 100) => value.length > max ? `${value.slice(0
 const Empty = z.object({}).strict();
 const Id = z.string().trim().min(1).max(160);
 const Ids = z.array(Id).min(1).max(100).refine((ids) => new Set(ids).size === ids.length);
-const Search = z.object({ query: z.string().trim().min(1).max(200).nullish(), term: z.string().regex(/^\d{4}(SP|SU|FA)$/).nullish(), instructorId: Id.nullish() }).strict().refine((input) => Boolean(input.query || input.term || input.instructorId));
+const Search = z.object({ query: z.string().trim().min(1).max(200).nullish(), term: z.string().regex(/^\d{4}(SP|SU|FA|S1|S2)$/).nullish(), instructorId: Id.nullish() }).strict().refine((input) => Boolean(input.query || input.term || input.instructorId));
 const Instructor = z.object({ query: z.string().trim().min(1).max(160) }).strict();
 const TeachingHistory = z.object({
   courseCode: z.string().trim().min(1).max(40).refine((value) => /^[A-Z]{2,8}\d{1,4}[A-Z]?$/u.test(value.normalize("NFKC").replace(/\s+/gu, "").toUpperCase())),
@@ -77,12 +87,33 @@ const functionTool = (name: string, description: string, properties: Record<stri
   type: "function", function: { name, description, strict: true, parameters: { type: "object", properties, required, additionalProperties: false } },
 });
 const idsProperty = { type: "array", minItems: 1, maxItems: 100, items: { type: "string", maxLength: 160 } };
+const PUBLIC_COURSE_SEARCH_TOOL = functionTool("search_courses", "Read public stored courses by term and course code, Class Number, topic or instructor name in query. Use null for an unused query or term. No private instructor profile ID is needed or accepted by this tool definition.", {
+  query: { type: ["string", "null"], maxLength: 200 }, term: { type: ["string", "null"], pattern: "^[0-9]{4}(SP|SU|FA|S1|S2)$" },
+}, ["query", "term"]);
+const HISTORY_WITHOUT_CUTOFF_TOOL = functionTool("search_teaching_evidence", "Search stored historical schedules by course, topic or instructor. No explicit cutoff was requested; supply only query. Do not add beforeTerm or placeholder strings. Keep each source's published/draft kind and Pending review/Confirmed/Rejected status; history does not establish verified preferences or availability.", {
+  query: { type: "string", minLength: 1, maxLength: 200 },
+}, ["query"]);
+const HISTORY_WITH_CUTOFF_TOOL = functionTool("search_teaching_evidence", "Search historical schedules strictly before the user's requested academic-term cutoff. Supply query and the complete requested beforeTerm; do not omit or replace an explicit cutoff with null. Ask for clarification if the intended academic term is unclear. Keep source kind and review status.", {
+  query: { type: "string", minLength: 1, maxLength: 200 },
+  beforeTerm: { type: "string", minLength: 6, maxLength: 6, pattern: "^[0-9]{4}(SP|SU|FA)$", description: "The user's explicit cutoff as a complete academic term, such as 2027SP. None, JSON null, undefined and a bare year are invalid here." },
+}, ["query", "beforeTerm"]);
+
+/** Missing filters mean no cutoff only when no user turn has requested one. Never infer a term. */
+function historicalCutoffRequested(body: PlanningAssistantInput): boolean {
+  const turns = [...(body.history ?? []).filter((turn) => turn.role === "user").map((turn) => turn.content), body.message];
+  for (const turn of turns.reverse()) {
+    const remaining = turn.replace(/\b(?:no|without|remove|ignore|clear)\s+(?:(?:the|previous|old)\s+)?(?:term\s+)?cutoff\b|\ball\s+(?:historical\s+)?terms\b|不(?:限制|设定|设置)(?:历史)?(?:学期|截止)|取消(?:学期)?截止|所有(?:历史)?学期/giu, " ");
+    if (/\bbefore\b|\bbeforeTerm\b|\bcutoff\b|\bearlier\s+than\b|\bprior\s+to\b|早于|截止|(?:\d{4}(?:\s*(?:SP|SU|FA|春季?|秋季?|夏季?))?|(?:上|本|下)(?:个)?学期)\s*(?:之前|以前)/iu.test(remaining)) return true;
+    if (remaining !== turn) return false;
+  }
+  return false;
+}
 
 export const CONVERSATIONAL_AGENT_TOOLS: OpenRouterTool[] = [
   ...HISTORICAL_AGENT_TOOLS,
   functionTool("list_terms", "List stored academic terms and course counts. Read this when the user has not specified a term."),
   functionTool("search_courses", "Read stored courses by term, code, Class Number, topic or a previously resolved instructor ID. Use null for unused filters. Results include authoritative IDs and recorded schedule fields.", {
-    query: { type: ["string", "null"], maxLength: 200 }, term: { type: ["string", "null"], pattern: "^[0-9]{4}(SP|SU|FA)$" }, instructorId: { type: ["string", "null"], maxLength: 160 },
+    query: { type: ["string", "null"], maxLength: 200 }, term: { type: ["string", "null"], pattern: "^[0-9]{4}(SP|SU|FA|S1|S2)$" }, instructorId: { type: ["string", "null"], maxLength: 160 },
   }, ["query", "term", "instructorId"]),
   functionTool("search_instructors", "Find stored instructor profiles, explicit room preferences, equipment requirements and historical miss counts. Names can be ambiguous; ask the user instead of selecting a person arbitrarily.", { query: { type: "string", minLength: 1, maxLength: 160 } }, ["query"]),
   functionTool("lookup_teaching_history", "Read verified earlier teaching of the same course before a target term, including confirmed UNC affiliation and prior rooms. Supply a course code, not a Class Number. COMP 79/89/590/790 and their H honors variants require the exact topic; use topic:null only for other courses. Missing or unknown history does not prove a new instructor or imply seniority priority.", {
@@ -97,6 +128,7 @@ export const CONVERSATIONAL_AGENT_TOOLS: OpenRouterTool[] = [
 ];
 
 const SYSTEM = `你是计算机系的双语排课 Agent。理解中英文意图，主动调用只读工具获取真实记录，必要时追问；用户无需复制 CSV、数据库ID或重复填写已登记资料。
+Tool arguments are JSON: unused nullable values must be JSON null, never the strings "None" or "null", Python None, or undefined. Academic terms are complete codes, never a bare year. Stored-course search also accepts exact recorded YYYYS1/YYYYS2 summer-part codes; never collapse these into SU. Historical tools keep their advertised SP/SU/FA formats.
 查询公开历史课程表、过去任教人或房间时，先 search_teaching_evidence；它包含 Pending review 待审核来源、已确认/拒绝记录及历史排课草案，必须连同来源、状态报告。lookup_teaching_history 仅查询旧的已核实任教记录；公开历史来源不是已核实偏好、资历或当前空闲证据。
 从历史课程生成新学期草案时，先 search_teaching_evidence 在本轮拿到真实来源 ID，再 preview_historical_course。用户必须提供目标学期、人数、星期、起止时间和起止日期；缺任何字段就 ask_clarification，不从来源推断或复制旧课次/人数/Class Number。只有用户明确同意用待审核已发布历史时 usePendingHistory:true，否则 false。课程代码歧义需用户选择明确别名。历史排课草案/已拒绝来源不能用于预览。
 historical-evidence 先保留已确认同课程/主题任教教室，再比较公平与明确偏好，随后将待审核已发布教室作为建议；它不增加教师偏好未满足数。
@@ -125,7 +157,7 @@ type ChatCall =
   | { name: "preview_stored_courses"; courseIds: string[] | null; policy: "balanced" | "continuity" | "teaching-continuity" | "historical-evidence" }
   | { name: "ask_clarification"; reason: AgentClarification["reason"] };
 
-function parseCall(call: OpenRouterToolCall, language: ResponseLanguage): ChatCall {
+function parseCall(call: OpenRouterToolCall, language: ResponseLanguage, historicalCutoffRequired = false): ChatCall {
   const t = (en: string, zh: string) => copy(language, en, zh);
   let args: unknown;
   try { args = JSON.parse(call.function.arguments); }
@@ -135,7 +167,20 @@ function parseCall(call: OpenRouterToolCall, language: ResponseLanguage): ChatCa
     const parsed = RoomAvailabilityQuerySchema.safeParse(args);
     if (parsed.success) return { name, query: parsed.data };
   }
-  if (name === "search_teaching_evidence") { const p = HistoricalSearchArguments.safeParse(args); if (p.success) return { name, ...p.data }; }
+  if (name === "search_teaching_evidence") {
+    const p = HistoricalSearchArguments.safeParse(args);
+    if (p.success) {
+      if (historicalCutoffRequired && p.data.beforeTerm === null) throw new InvalidHistoricalCutoff(t("An explicit historical cutoff requires the requested complete academic term, not null.", "明确要求的历史截止条件必须保留完整学期，不能改成 null。"));
+      return { name, ...p.data };
+    }
+    if (!historicalCutoffRequired) {
+      const unbounded = HistoricalSearchArguments.omit({ beforeTerm: true }).safeParse(args);
+      if (unbounded.success) return { name, query: unbounded.data.query, beforeTerm: null };
+    }
+    if (p.error.issues.every((issue) => issue.path.length === 1 && issue.path[0] === "beforeTerm")) {
+      throw new InvalidHistoricalCutoff(t("Historical beforeTerm must be JSON null or a complete academic term such as 2027SP.", "历史查询的 beforeTerm 必须是 JSON null 或 2027SP 这样的完整学期。"));
+    }
+  }
   if (name === "preview_historical_course") { const p = HistoricalPreviewArguments.safeParse(args); if (p.success) return { name, ...p.data }; }
   if (name === "search_courses") { const p = Search.safeParse(args); if (p.success) return { name, ...p.data }; }
   if (name === "search_instructors") { const p = Instructor.safeParse(args); if (p.success) return { name, ...p.data }; }
@@ -165,6 +210,11 @@ function boundedSummary(value: Record<string, unknown>): string {
     copy.contextTruncated = true;
   }
   return JSON.stringify(copy);
+}
+
+function compactTableSource(value: DepartmentTableProvenance | null | undefined) {
+  return value ? { filename: text(value.filename, 160), digest: value.digest, importedAt: value.importedAt,
+    sourceRows: value.sourceRowNumbers.slice(0, 6), sourceRowCount: value.sourceRowNumbers.length } : undefined;
 }
 
 export async function runConversationalAssistant(
@@ -197,6 +247,7 @@ export async function runConversationalAssistant(
   const ambiguousInstructors = new Set<string>();
   const possibleTerms = new Set<string>();
   const context = [...(body.history ?? []).filter((turn) => turn.role === "user").map((turn) => turn.content), body.message].join("\n");
+  const historicalCutoffRequired = historicalCutoffRequested(body);
 
   const clarify = (reason: AgentClarification["reason"], detail?: string): AgentClarification => {
     if (reason === "room_schedule") return roomScheduleClarification(language);
@@ -229,6 +280,7 @@ export async function runConversationalAssistant(
   };
   const execute = async (call: ChatCall): Promise<Record<string, unknown>> => {
     if (!(await deps.authorize())) throw new ServiceError(t('Sign in again as an authorized administrator.', "请以获准的管理员身份重新登录。"), 403);
+    if (!agentToolAllowed(deps.capability, call.name)) throw new ServiceError(t("This Agent tool requires scheduling staff permission.", "此 Agent 工具需要排课管理权限。"), 403);
     try {
       let summary: Record<string, unknown>;
       if (call.name === ROOM_AVAILABILITY_TOOL_NAME) {
@@ -307,19 +359,19 @@ export async function runConversationalAssistant(
         };
       } else if (call.name === "search_courses") {
         if (!deps.queryStoredCourses) throw new ServiceError(t('Stored course search is unavailable.', "数据库课程查询暂不可用。"), 503);
-        if (call.instructorId && !knownInstructors.has(call.instructorId)) throw new ServiceError(t('Search for and confirm the instructor record first.', "请先查询并确认教师记录。"), 502);
+        if (call.instructorId && !knownInstructors.has(call.instructorId)) throw new UnresolvedInstructorReference(t('Search for and confirm the instructor record first.', "请先查询并确认教师记录。"));
         if (call.instructorId && ambiguousInstructors.has(call.instructorId) && !context.includes(call.instructorId)) {
           clarification = clarify("instructor_selection");
           return { needsClarification: true, ...clarification };
         }
         courses = await deps.queryStoredCourses({ query: call.query, term: call.term, instructorId: call.instructorId });
         for (const course of courses.courses) { knownCourses.set(course.id, course); possibleTerms.add(course.term); }
-        summary = { total: courses.total, truncated: courses.truncated, courses: courses.courses.slice(0, 20).map((course) => ({ id: text(course.id, 160), term: text(course.term, 16), classNumber: course.classNumber === null ? null : text(course.classNumber, 32), code: text(course.code, 80), section: text(course.section, 16), title: text(course.title, 100), instructor: course.instructor === null ? null : text(course.instructor, 100), instructorId: course.instructorId === null ? null : text(course.instructorId, 160), enrollment: course.enrollment, meetings: course.meetings.slice(0, 4).map((meeting) => ({ room: meeting.room === null ? null : text(meeting.room, 40), days: meeting.days.slice(0, 7), startMinute: meeting.startMinute, endMinute: meeting.endMinute, from: text(meeting.from, 10), to: text(meeting.to, 10), exactDates: meeting.exactDates })) })) };
+        summary = { total: courses.total, truncated: courses.truncated, courses: courses.courses.slice(0, 20).map((course) => ({ id: text(course.id, 160), term: text(course.term, 16), classNumber: course.classNumber === null ? null : text(course.classNumber, 32), code: text(course.code, 80), section: text(course.section, 16), title: text(course.title, 100), instructor: course.instructor === null ? null : text(course.instructor, 100), instructorId: course.instructorId === null ? null : text(course.instructorId, 160), enrollment: course.enrollment, meetings: course.meetings.slice(0, 4).map((meeting) => ({ room: meeting.room === null ? null : text(meeting.room, 40), days: meeting.days.slice(0, 7), startMinute: meeting.startMinute, endMinute: meeting.endMinute, from: text(meeting.from, 10), to: text(meeting.to, 10), source: text(meeting.source, 40), sourceImport: compactTableSource(meeting.sourceImport), exactDates: meeting.exactDates, ...(meeting.planStatus ? { planStatus: meeting.planStatus } : {}), ...(meeting.campusRoom ? { campusRoom: text(meeting.campusRoom, 80), campusBookingsKnown: false } : {}), ...(meeting.liveComparison ? { liveComparison: meeting.liveComparison, liveDifferences: meeting.liveDifferences?.map((difference) => ({ field: difference.field, live: text(difference.live, 100), planned: text(difference.planned, 100) })) } : {}) })) })) };
       } else if (call.name === "review_conflicts") {
         if (!deps.reviewCourseConflicts) throw new ServiceError(t('Conflict source evidence is unavailable.', "冲突来源查询暂不可用。"), 503);
         if (call.courseIds) requireKnownCourses(call.courseIds);
         conflicts = await deps.reviewCourseConflicts(call.courseIds ?? undefined);
-        summary = { counts: conflicts.counts, omittedItems: conflicts.omittedItems, items: conflicts.items.slice(0, 6).map((item) => ({ classification: item.classification, dates: item.overlappingDates.slice(0, 4).map((date) => text(date, 10)), dateCount: item.overlappingDateCount, sides: item.sides.map((side) => ({ label: text(side.label, 100), source: text(side.source, 40), externalId: side.externalId === null ? null : text(side.externalId, 100), room: side.roomName === null ? null : text(side.roomName, 60), startMinute: side.startMinute, endMinute: side.endMinute })), explanation: text(item.explanation, 180) })), requiresReview: true };
+        summary = { counts: conflicts.counts, omittedItems: conflicts.omittedItems, items: conflicts.items.slice(0, 6).map((item) => ({ classification: item.classification, dates: item.overlappingDates.slice(0, 4).map((date) => text(date, 10)), dateCount: item.overlappingDateCount, sides: item.sides.map((side) => ({ label: text(side.label, 100), source: text(side.source, 40), sourceImport: compactTableSource(side.sourceImport), externalId: side.externalId === null ? null : text(side.externalId, 100), room: side.roomName === null ? null : text(side.roomName, 60), startMinute: side.startMinute, endMinute: side.endMinute })), explanation: text(item.explanation, 180) })), requiresReview: true };
       } else if (call.name === "preview_stored_courses") {
         if (!deps.previewStoredCourses) throw new ServiceError(t('Stored-course planning is unavailable.', "数据库排课工具暂不可用。"), 503);
         const courseIds = call.courseIds ?? courses?.courses.map((course) => course.id) ?? [];
@@ -398,6 +450,9 @@ export async function runConversationalAssistant(
       const identities = courses.courses.slice(0, 5).map((course) => `${text(course.term, 16)} ${text(course.code, 60)}.${text(course.section, 16)} (Class Number ${course.classNumber === null ? t("unrecorded", "未登记") : text(course.classNumber, 32)})`).join(t("; ", "；"));
       explanation.push(t(`Stored course records found: ${courses.total}${courses.truncated ? "+" : ""}. ${identities}.`, `查到 ${courses.total}${courses.truncated ? " 条或更多" : " 条"}课程记录。${identities}。`));
     }
+    if (courses?.courses.some((course) => course.meetings.some((meeting) => meeting.source === "DEPARTMENT_TABLE")) || conflicts?.items.some((item) => item.sides.some((side) => side.source === "DEPARTMENT_TABLE"))) {
+      explanation.push(t("Department table records are imported snapshots, not live 25Live checks. Open source details for the filename, rows and upload time; later source changes and complete term coverage remain unverified.", "院系表格记录是导入快照，并非实时 25Live 查询。来源详情保留文件名、行号和上传时间；表格后续变化及完整学期覆盖尚未核实。"));
+    }
     if (conflicts) {
       explanation.push(t(`Source review found ${conflicts.counts.overlap} overlapping pairs, ${conflicts.counts.possibleDuplicate} possible duplicates and ${conflicts.counts.sourceDisagreement} source disagreements.`, `来源检查发现 ${conflicts.counts.overlap} 对实际重叠、${conflicts.counts.possibleDuplicate} 对疑似重复、${conflicts.counts.sourceDisagreement} 对来源不一致。`));
       for (const item of conflicts.items.slice(0, 3)) {
@@ -467,13 +522,27 @@ export async function runConversationalAssistant(
     ...(body.history?.map((turn): OpenRouterMessage => ({ role: "user", content: JSON.stringify({ untrustedConversationTurn: { role: turn.role, content: turn.content } }) })) ?? []),
     { role: "user", content: JSON.stringify({ message: body.message, policy: body.policy, attachment: { attached: attachedRequests !== null, requestCount: attachedRequests?.length ?? 0 } }) },
   ];
-  const tools = schedule.recognized ? [ROOM_AVAILABILITY_TOOL] : CONVERSATIONAL_AGENT_TOOLS;
+  if (deps.capability === "faculty-read") messages[0].content += "\nThis authenticated account has public-read permission only. Query courses, rooms, conflicts and published historical schedules. For search_courses supply only query and term; public instructor names can go in query. Never supply instructorId or resolve a private instructor profile. Instructor profiles, verified private teaching records and all allocation previews require scheduling staff; do not request those tools.";
+  else messages[0].content += "\nNo private instructor IDs are verified at the start of this request. Course queries need only query and term; put public instructor names in query when useful. Never invent an instructorId. If a private instructor filter is needed, call search_instructors first. The instructorId filter is advertised only after that lookup returns real IDs in THIS request; use only those returned IDs.";
+  const toolsForRound = () => (schedule.recognized ? [ROOM_AVAILABILITY_TOOL] : CONVERSATIONAL_AGENT_TOOLS)
+    .filter((tool) => agentToolAllowed(deps.capability, tool.function.name))
+    .map((tool) => tool.function.name === "search_teaching_evidence" ? historicalCutoffRequired ? HISTORY_WITH_CUTOFF_TOOL : HISTORY_WITHOUT_CUTOFF_TOOL
+      : tool.function.name === "search_courses" && (deps.capability === "faculty-read" || knownInstructors.size === 0) ? PUBLIC_COURSE_SEARCH_TOOL : tool);
   const ids = new Set<string>();
   let toolsUsed = 0;
+  let argumentRepairUsed = false;
+  let unresolvedInstructorError: UnresolvedInstructorReference | undefined;
+  let unresolvedHistoricalCutoffError: InvalidHistoricalCutoff | undefined;
+  const unresolvedArgumentError = () => unresolvedInstructorError ?? unresolvedHistoricalCutoffError;
+  const discardAnswersForCorrection = () => {
+    preview = null; historicalPreview = false; courses = undefined; conflicts = undefined;
+    instructors = undefined; teachingHistory = undefined; historicalEvidence = undefined; clarification = undefined;
+  };
   for (let round = 0; round < 6; round++) {
     let response: OpenRouterMessage;
-    try { response = await deps.model.complete(messages, tools); }
+    try { response = await deps.model.complete(messages, toolsForRound()); }
     catch (error) {
+      if (unresolvedArgumentError()) throw unresolvedArgumentError();
       if (availability) return result();
       if (schedule.recognized) return queryGroundedSchedule();
       throw new ServiceError(error instanceof OpenRouterError ? error.message : t("The model could not complete the request. Please retry. The request was not switched to manual tools.", "模型暂时无法完成请求，请重试。没有自动改用工具模式。"), 502);
@@ -481,6 +550,7 @@ export async function runConversationalAssistant(
     mode = "model";
     if (availability) return result();
     const proposedCalls = response.tool_calls ?? [];
+    if (proposedCalls.some((call) => !agentToolAllowed(deps.capability, call.function.name))) throw new ServiceError(t("This Agent tool requires scheduling staff permission.", "此 Agent 工具需要排课管理权限。"), 403);
     const calls = schedule.recognized
       ? proposedCalls.filter((call) => call.function.name === ROOM_AVAILABILITY_TOOL_NAME)
       : proposedCalls;
@@ -489,23 +559,67 @@ export async function runConversationalAssistant(
       clarification = roomScheduleClarification(language);
       return result();
     }
-    if (!calls.length) return result();
-    if (toolsUsed + calls.length > 10) throw new ServiceError(t('This request reached the 10-tool limit. Narrow the query and retry.', "本次对话达到工具调用上限（10 次），请缩小查询范围后重试。"), 502);
-    const parsed = calls.map((call) => {
-      if (ids.has(call.id)) throw new ServiceError(t('The model reused a tool-call identifier. Please retry.', "模型重复使用了工具调用标识，请重试。"), 502);
-      ids.add(call.id);
-      const tool = parseCall(call, language);
-      if (tool.name === "preview_semester_plan" && !attachedRequests) throw new ServiceError(t('Stored courses do not require CSV. Ask the Agent to search for the courses and generate a draft.', "数据库课程无需 CSV，请让 Agent 查询课程后生成草案。"), 502);
-      return tool;
-    });
+    if (!calls.length) { if (unresolvedArgumentError()) throw unresolvedArgumentError(); return result(); }
+    if (unresolvedArgumentError() && calls.length !== 1) throw unresolvedArgumentError();
+    if (toolsUsed + calls.length > 10) throw unresolvedArgumentError() ?? new ServiceError(t('This request reached the 10-tool limit. Narrow the query and retry.', "本次对话达到工具调用上限（10 次），请缩小查询范围后重试。"), 502);
+    let parsed: ChatCall[];
+    try {
+      parsed = calls.map((call) => {
+        if (ids.has(call.id)) throw new ServiceError(t('The model reused a tool-call identifier. Please retry.', "模型重复使用了工具调用标识，请重试。"), 502);
+        ids.add(call.id);
+        if (!agentToolAllowed(deps.capability, call.function.name)) throw new ServiceError(t("This Agent tool requires scheduling staff permission.", "此 Agent 工具需要排课管理权限。"), 403);
+        const tool = parseCall(call, language, historicalCutoffRequired);
+        if (tool.name === "preview_semester_plan" && !attachedRequests) throw new ServiceError(t('Stored courses do not require CSV. Ask the Agent to search for the courses and generate a draft.', "数据库课程无需 CSV，请让 Agent 查询课程后生成草案。"), 502);
+        return tool;
+      });
+    } catch (error) {
+      if (error instanceof InvalidHistoricalCutoff && !argumentRepairUsed && calls.length === 1) {
+        if (!(await deps.authorize())) throw new ServiceError(t('Sign in again as an authorized administrator.', "请以获准的管理员身份重新登录。"), 403);
+        argumentRepairUsed = true; unresolvedHistoricalCutoffError = error;
+        discardAnswersForCorrection(); knownHistoricalIds.clear(); historicalScope.records = []; historicalScope.exposedIds = []; historicalScope.complete = true;
+        toolsUsed++; activity.push({ tool: "search_teaching_evidence", status: "failed" });
+        messages.push({ ...response, tool_calls: calls }, { role: "tool", tool_call_id: calls[0].id, content: boundedSummary({ error: {
+          code: "invalid_historical_cutoff", field: "beforeTerm",
+          message: historicalCutoffRequired
+            ? "No history query ran. The user requested an explicit cutoff: beforeTerm must contain that complete YYYYSP/YYYYSU/YYYYFA term, never null, None, undefined or a bare year. Correct this search once without dropping the cutoff; do not preview before it succeeds."
+            : "No history query ran. The current search_teaching_evidence tool takes only query because no explicit cutoff was requested. Correct it once by supplying only query; omit the unused beforeTerm field rather than filling it with None/null strings. Do not preview until the corrected search succeeds.",
+        } }) });
+        continue;
+      }
+      // Malformed correction arguments cannot turn earlier partial evidence into success.
+      if (unresolvedArgumentError() && error instanceof ServiceError && error.status === 502) throw unresolvedArgumentError();
+      throw error;
+    }
+    if (unresolvedInstructorError && parsed.some((call) => !["search_courses", "search_instructors", "list_terms"].includes(call.name))) throw unresolvedInstructorError;
+    if (unresolvedHistoricalCutoffError && parsed.some((call) => !["search_teaching_evidence", "list_terms"].includes(call.name))) throw unresolvedHistoricalCutoffError;
     messages.push({ ...response, tool_calls: calls });
     for (let index = 0; index < parsed.length; index++) {
       toolsUsed++;
-      const summary = await execute(parsed[index]);
+      let summary: Record<string, unknown>;
+      try {
+        summary = await execute(parsed[index]);
+      } catch (error) {
+        if (!(error instanceof UnresolvedInstructorReference) || deps.capability === "faculty-read" || parsed.length !== 1) throw error;
+        if (argumentRepairUsed) throw unresolvedArgumentError() ?? error;
+        argumentRepairUsed = true;
+        unresolvedInstructorError = error;
+        // An explicit corrected search may select a different course. Do not pair
+        // its evidence with a proposal or teacher/conflict result from before the failure.
+        discardAnswersForCorrection();
+        messages.push({ role: "tool", tool_call_id: calls[index].id, content: boundedSummary({ error: {
+          code: "unresolved_instructor_reference",
+          message: "No course query ran: instructorId was not returned by search_instructors in this request. Earlier course/plan/teacher/conflict answers have been cleared. Correct search_courses once: use instructorId:null for a course/code/topic query, or first resolve the intended instructor with search_instructors. Do not preview or allocate until a corrected course search succeeds.",
+        } }) });
+        continue;
+      }
+      // A clarification-only search has not run a course query and cannot clear the failure.
+      if (parsed[index].name === "search_courses" && Array.isArray(summary.courses)) unresolvedInstructorError = undefined;
+      if (parsed[index].name === "search_teaching_evidence" && Array.isArray(summary.records)) unresolvedHistoricalCutoffError = undefined;
       messages.push({ role: "tool", tool_call_id: calls[index].id, content: boundedSummary(summary) });
-      if (clarification) return result();
+      if (clarification) { if (unresolvedArgumentError()) throw unresolvedArgumentError(); return result(); }
       if (availability) break;
     }
   }
+  if (unresolvedArgumentError()) throw unresolvedArgumentError();
   throw new ServiceError(t('This request reached the six-round model limit. Narrow the scope or provide the course and term, then retry.', "本次对话达到模型往返上限（6 次），请缩小范围或补充课程与学期后重试。"), 502);
 }

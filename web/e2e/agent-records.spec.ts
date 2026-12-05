@@ -1,6 +1,11 @@
+import { openBatchRoomProposals } from "./workspace-helpers";
 import { test, expect } from "@playwright/test";
 
-test("assistant searches course identity, reviews source evidence and summarizes rooms", async ({ page }) => {
+test("assistant searches course identity, reviews source evidence and summarizes rooms", async ({ page, request }) => {
+  const inventoryResponse = await request.get("/api/planning/records");
+  expect(inventoryResponse.ok()).toBe(true);
+  const inventory = await inventoryResponse.json();
+  expect(inventory.rooms.some((room: { name: string }) => room.name === "FB009")).toBe(true);
   await page.goto("/#assistant");
   const panel = page.getByLabel("Agent workspace");
   await expect(panel).toContainText("Tools mode");
@@ -29,7 +34,7 @@ test("assistant searches course identity, reviews source evidence and summarizes
   await panel.getByLabel("Assistant task").selectOption("rooms");
   await panel.getByRole("button", { name: "Show room statistics" }).click();
   await expect(panel.getByRole("heading", { name: /Recorded room inventory/ })).toBeVisible();
-  await expect(panel).toContainText("13 rooms");
+  await expect(panel).toContainText(`${inventory.rooms.length} rooms`);
   await expect(panel.getByText(/features unrecorded/).first()).toBeVisible();
 });
 
@@ -101,6 +106,7 @@ test("fairness planning reads recorded preferences and exposes policy and teache
     `fair-b,Fictional B,20,M,09:00,09:50,2027-01-25,2027-01-25,2027SP,${teachers[1].id}`,
   ].join("\n");
   await page.goto("/#semester-planning");
+  await openBatchRoomProposals(page);
   await page.getByLabel("Course CSV", { exact: true }).fill(csv);
   await page.getByLabel("Semester allocation policy", { exact: true }).selectOption("balanced");
   const response = page.waitForResponse((r) => r.url().includes("/api/planning/semester") && r.request().method() === "POST");
@@ -128,6 +134,7 @@ test("new tools and records fit a narrow mobile viewport", async ({ page }) => {
   expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
   await page.evaluate(() => window.scrollTo(0, 0));
   await page.screenshot({ path: "test-results/agent-rooms-mobile.png", fullPage: true });
+  await page.getByRole("navigation", { name: "Workspace navigation", exact: true }).getByText("More", { exact: true }).click();
   await page.getByRole("link", { name: "Courses", exact: true }).click();
   await page.getByText("Instructor preferences, room records and history", { exact: true }).click();
   await expect(page.getByRole("button", { name: "Save instructor", exact: true })).toBeVisible();

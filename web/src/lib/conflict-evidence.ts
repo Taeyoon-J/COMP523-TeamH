@@ -1,5 +1,6 @@
 import { meetingDatesFor, type MeetingDatePattern } from "./scheduling";
 import { parseCourseTitle } from "./course-match";
+import { departmentTableProvenance, type DepartmentTableProvenance } from "./source-provenance";
 
 export type ConflictClassification = "overlap" | "possible_duplicate" | "source_disagreement";
 
@@ -19,6 +20,8 @@ export interface ConflictSourceRecord extends MeetingDatePattern {
   section?: string;
   /** A verified cross-source event mapping, when recorded by synchronization. */
   canonicalMeetingId?: string | null;
+  /** Import envelope is projected only after validation; no raw source rows are exposed. */
+  sourceImport?: unknown;
 }
 
 export interface ConflictEvidenceSide {
@@ -35,6 +38,7 @@ export interface ConflictEvidenceSide {
   classNumber: string | null;
   recordedDates?: string[];
   recordedDateCount?: number;
+  sourceImport?: DepartmentTableProvenance | null;
 }
 
 export interface ConflictEvidence {
@@ -52,6 +56,8 @@ export interface ConflictReview {
   counts: { overlap: number; possibleDuplicate: number; sourceDisagreement: number };
   items: ConflictEvidence[];
   omittedItems: number;
+  /** Scope limitation for locally compared campus classrooms outside the configured inventory. */
+  scopeNote?: string;
 }
 
 const normalizeTitle = (value: string) => value.trim().replace(/\s+/g, " ").toLowerCase();
@@ -77,6 +83,7 @@ function side(record: ConflictSourceRecord): ConflictEvidenceSide {
     startMinute: record.startMinute, endMinute: record.endMinute,
     term: record.term ?? null, classNumber: record.classNumber ?? null,
     recordedDates: dates.slice(0, 60), recordedDateCount: dates.length,
+    ...(record.sourceImport ? { sourceImport: departmentTableProvenance(record.sourceImport) } : {}),
   };
 }
 

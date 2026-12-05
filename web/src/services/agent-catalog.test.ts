@@ -36,6 +36,24 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe("Agent catalogue tools", () => {
+  it("reads the team's saved campus-room plan status and literal 25Live differences", async () => {
+    const f = fixture();
+    db.course.findMany.mockResolvedValue([{ ...f.course, term: "2027S1", meetings: [{ ...f.course.meetings[0], roomId: null, room: null, campusRoom: "Carroll 0111", planStatus: "DRAFT", live: {
+      roomName: "FB009", days: ["MON"], startMinute: 540, endMinute: 600, startDate: "2026-10-05", endDate: "2026-10-19",
+    } }] }]);
+    const result = await queryStoredCourses({ query: "COMP790", term: "2027S1" });
+    expect(result.courses[0].meetings[0]).toMatchObject({ room: "Carroll 0111", campusRoom: "Carroll 0111", planStatus: "DRAFT", liveComparison: "differs", liveDifferences: [{ field: "room", live: "FB009", planned: "Carroll 0111" }] });
+    expect(db.course.findMany.mock.calls[0][0].where.term).toBe("2027S1");
+  });
+  it("retains department table identity and projects only its source envelope", async () => {
+    const f = fixture();
+    const sourceImport = { kind: "department_table", filename: "fictional-department.csv", digest: "a".repeat(64), sourceRowNumbers: [2, 3], importedAt: "2026-12-02T18:00:00.000Z" };
+    db.course.findMany.mockResolvedValue([{ ...f.course, classNumber: "00123", meetings: [{ ...f.course.meetings[0], source: "DEPARTMENT_TABLE", sourceImport: { ...sourceImport, rawRows: ["not public"] } }] }]);
+    const result = await queryStoredCourses({ query: "00123", term: "2026FA" });
+    expect(result.courses[0]).toMatchObject({ classNumber: "00123", meetings: [{ source: "DEPARTMENT_TABLE", sourceImport }] });
+    expect(JSON.stringify(result)).not.toContain("not public");
+  });
+
   it("lists only recorded terms and counts", async () => {
     db.course.groupBy.mockResolvedValue([{ term: "2026FA", _count: { _all: 10 } }]);
     expect(await listPlanningTerms()).toEqual({ terms: [{ term: "2026FA", count: 10 }] });

@@ -1,3 +1,4 @@
+import { openBatchRoomProposals } from "./workspace-helpers";
 import { test, expect } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 
@@ -8,19 +9,21 @@ const csv = [
 ].join("\n");
 
 test("workbench exposes truthful source and assistant status", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/#schedule");
   await expect(page.getByRole("heading", { name: "Room calendar", level: 1 })).toBeVisible();
+  await page.getByRole("navigation", { name: "Workspace navigation", exact: true }).getByText("More", { exact: true }).click();
   await expect(page.getByLabel("Data sources")).toContainText("Full-semester coverage unverified");
   await page.getByRole("link", { name: "Assistant", exact: true }).click();
   await expect(page.getByLabel("Agent workspace")).toContainText("Tools mode");
   await expect(page.getByLabel("Agent workspace")).toContainText("AI is not configured");
   await page.getByRole("link", { name: "Calendar", exact: true }).click();
-  await expect(page.getByLabel("Find a room")).toBeVisible();
+  await expect(page.getByRole("searchbox", { name: "Find a room", exact: true })).toBeVisible();
 });
 
 test("semester preview preserves unresolved requests, exports and database state", async ({ page, request }) => {
   const before = await (await request.get("/api/schedule")).json();
   await page.goto("/#semester-planning");
+  await openBatchRoomProposals(page);
   await page.getByLabel("Course CSV", { exact: true }).fill(csv);
   const response = page.waitForResponse((r) => r.url().includes("/api/planning/semester") && r.request().method() === "POST");
   await page.getByRole("button", { name: "Generate read-only draft" }).click();
@@ -36,15 +39,23 @@ test("semester preview preserves unresolved requests, exports and database state
   const exported = JSON.parse(await readFile((await file.path())!, "utf8"));
   expect(exported.plan.unassigned[0].request.id).toBe("REVIEW-2");
   expect(exported.sources.twentyFiveLiveMode).toBe("mock");
-  expect(exported.coverage.length).toBe(26);
+  expect(exported.coverage).toEqual(preview.coverage);
+  expect(exported.coverage.length).toBe(before.rooms.length * preview.plan.summary.requested);
   const after = await (await request.get("/api/schedule")).json();
-  expect(after).toEqual(before);
+  // The API does not promise database row order. Compare every record and field by unique ID.
+  const orderedMeetings = (rows: { id: string }[]) => {
+    expect(new Set(rows.map((row) => row.id)).size).toBe(rows.length);
+    return [...rows].sort((a, b) => a.id.localeCompare(b.id));
+  };
+  expect({ ...after, meetings: orderedMeetings(after.meetings) }).toEqual({ ...before, meetings: orderedMeetings(before.meetings) });
 });
 
 test("draft recovery is explicit and clear removes browser data", async ({ page }) => {
   await page.goto("/#semester-planning");
+  await openBatchRoomProposals(page);
   await page.getByLabel("Course CSV", { exact: true }).fill(csv);
   await page.reload();
+  await openBatchRoomProposals(page);
   await expect(page.getByLabel("Course CSV", { exact: true })).toHaveValue("");
   await page.getByRole("button", { name: "Restore saved draft" }).click();
   await expect(page.getByLabel("Course CSV", { exact: true })).toHaveValue(csv);
@@ -61,6 +72,7 @@ test("draft recovery is explicit and clear removes browser data", async ({ page 
 
 test("editing CSV invalidates an existing proposal", async ({ page }) => {
   await page.goto("/#semester-planning");
+  await openBatchRoomProposals(page);
   await page.getByLabel("Course CSV", { exact: true }).fill(csv);
   await page.getByRole("button", { name: "Generate read-only draft" }).click();
   await expect(page.getByRole("heading", { name: "Your review draft" })).toBeVisible();
@@ -82,6 +94,7 @@ test("a late preview response cannot replace edited input", async ({ page, reque
     try { await route.fulfill({ json: payload }); } finally { finished(); }
   });
   await page.goto("/#semester-planning");
+  await openBatchRoomProposals(page);
   await page.getByLabel("Course CSV", { exact: true }).fill(csv);
   await page.getByRole("button", { name: "Generate read-only draft" }).click();
   await started;
@@ -97,6 +110,7 @@ test("ITS file-mode previews stay visible and clearly identify the snapshot", as
   payload.sources.twentyFiveLiveMode = "file";
   await page.route("**/api/planning/semester", (route) => route.fulfill({ json: payload }));
   await page.goto("/#semester-planning");
+  await openBatchRoomProposals(page);
   await page.getByLabel("Course CSV", { exact: true }).fill(csv);
   await page.getByRole("button", { name: "Generate read-only draft" }).click();
   await expect(page.getByRole("heading", { name: "Your review draft" })).toBeVisible();
@@ -119,6 +133,7 @@ test("assistant runs the real read-only preview tool without a model", async ({ 
   await expect(panel.getByText("Draft only. No rooms reserved. Verify availability and term coverage.", { exact: true })).toBeVisible();
   await expect(panel.getByText("Fictional spring seminar", { exact: true })).toBeVisible();
   await expect(panel.getByLabel("Unassigned courses").getByText("Fictional large lecture", { exact: true })).toBeVisible();
+  await panel.getByText("Details", { exact: true }).click();
   await expect(panel.getByRole("button", { name: "Download JSON" })).toBeVisible({ timeout: 2000 });
   const download = page.waitForEvent("download");
   await panel.getByRole("button", { name: "Download JSON" }).click();
@@ -160,7 +175,7 @@ test("assistant failure keeps the question available for retry", async ({ page }
 
 test("mobile layout keeps workbench and assistant within the viewport", async ({ page }) => {
   await page.setViewportSize({ width: 446, height: 844 });
-  await page.goto("/");
+  await page.goto("/#schedule");
   await expect(page.getByRole("heading", { name: "Room calendar", level: 1 })).toBeVisible();
   const overflowing = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   expect(overflowing).toBe(false);
@@ -171,28 +186,32 @@ test("mobile layout keeps workbench and assistant within the viewport", async ({
 
 test("task navigation preserves the draft and supports browser history", async ({ page }) => {
   await page.goto("/#semester-planning");
+  await openBatchRoomProposals(page);
   await page.getByLabel("Course CSV", { exact: true }).fill(csv);
+  await page.getByRole("navigation", { name: "Workspace navigation", exact: true }).getByText("More", { exact: true }).click();
   await page.getByRole("link", { name: "Courses", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Course list", level: 1 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Courses & data", level: 1 })).toBeVisible();
   await expect(page.getByLabel("Course CSV", { exact: true })).toBeHidden();
   await page.goBack();
   await expect(page.getByLabel("Course CSV", { exact: true })).toHaveValue(csv);
   await expect(page.getByLabel("Course CSV", { exact: true })).toBeVisible();
 });
 
-test("skip link focuses the current task without changing its view", async ({ page }) => {
+test("skip link focuses the current task without expanding optional batch tools", async ({ page }) => {
   await page.goto("/#semester-planning");
+  await expect(page.getByRole("link", { name: "Open term planner", exact: true })).toBeVisible();
   const skip = page.getByRole("link", { name: "Skip to workspace" });
   await skip.focus();
   await skip.press("Enter");
   await expect(page).toHaveURL(/#semester-planning$/);
-  await expect(page.getByLabel("Course CSV", { exact: true })).toBeVisible();
+  await expect(page.getByText("Batch room proposals", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Course CSV", { exact: true })).toBeHidden();
   await expect(page.locator("#task-content")).toBeFocused();
 });
 
 test("search dismissal restores keyboard focus and qualifies its evidence", async ({ page }) => {
-  await page.goto("/");
-  const search = page.getByLabel("Find a room");
+  await page.goto("/#schedule");
+  const search = page.getByRole("searchbox", { name: "Find a room", exact: true });
   await search.fill("Wednesday 1:15 min class with capacity at least 50");
   const panel = page.locator("#room-search-panel");
   await expect(panel).toContainText("current availability is unverified");
@@ -200,10 +219,21 @@ test("search dismissal restores keyboard focus and qualifies its evidence", asyn
   await panel.getByRole("button", { name: "Done", exact: true }).click();
   await expect(panel).toBeHidden();
   await expect(search).toBeFocused();
+  await search.click();
+  await expect(panel).toBeVisible();
+  await expect(panel.getByLabel("Or one date", { exact: true })).toBeVisible();
+  await panel.getByRole("button", { name: "Done", exact: true }).focus();
+  await page.keyboard.press("Enter");
+  await expect(panel).toBeHidden();
+  await expect(search).toBeFocused();
+  await search.click();
+  await expect(panel).toBeVisible();
+  await page.getByRole("link", { name: "Plan", exact: true }).focus();
+  await expect(panel).toBeHidden();
 });
 
 test("issues start compact and booking dialogs have an accessible name", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/#schedule");
   await expect(page.getByRole("button", { name: /Resolve COMP/ }).first()).toBeHidden();
   await page.getByText("Review issues", { exact: true }).click();
   await expect(page.getByRole("button", { name: /Resolve COMP/ }).first()).toBeVisible();
@@ -212,7 +242,7 @@ test("issues start compact and booking dialogs have an accessible name", async (
 });
 
 test("week calendar loads on demand and opens named course details", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/#schedule");
   await page.getByRole("button", { name: "Week calendar", exact: true }).click();
   await expect(page.getByRole("button", { name: "Next Week", exact: true })).toBeVisible();
   await page.getByRole("button", { name: /COMP 211-001.*FB009/ }).first().click();

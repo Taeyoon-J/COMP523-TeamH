@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { agentToolAllowed, type AgentCapability } from "@/lib/agent-capabilities";
 import { normalizeHistoryCourseCode } from "@/lib/course-history-identity";
 import type { HistoricalEvidenceQuery, HistoricalEvidenceResult } from "@/lib/historical-evidence";
 import type { HistoricalPreviewInput } from "@/lib/historical-preview";
@@ -18,20 +19,21 @@ import type { RoomAvailabilityEvidence, RoomAvailabilityQuery } from "@/lib/room
 import type { TeachingHistoryResult } from "./teaching-history";
 
 const Csv = z.string().min(1).max(100_000).refine((text) => new TextEncoder().encode(text).length <= 100_000);
-export const PlanningAssistantBody = z.object({ message: z.string().trim().min(1).max(4000), csv: Csv.optional(), action: z.enum(["plan", "search", "conflicts", "rooms", "history", "chat"]).optional(), term: z.string().regex(/^\d{4}(SP|SU|FA)$/).optional(), policy: z.enum(["balanced", "continuity", "teaching-continuity", "historical-evidence"]).optional(), history: z.array(z.object({ role: z.enum(["user", "assistant"]), content: z.string().trim().min(1).max(4000) }).strict()).max(12).optional() }).strict();
+export const PlanningAssistantBody = z.object({ message: z.string().trim().min(1).max(4000), csv: Csv.optional(), action: z.enum(["plan", "search", "conflicts", "rooms", "history", "chat"]).optional(), term: z.string().regex(/^\d{4}(SP|SU|FA|S1|S2)$/).optional(), policy: z.enum(["balanced", "continuity", "teaching-continuity", "historical-evidence"]).optional(), history: z.array(z.object({ role: z.enum(["user", "assistant"]), content: z.string().trim().min(1).max(4000) }).strict()).max(12).optional() }).strict();
 const EmptyArguments = z.object({}).strict();
-const SearchArguments = z.object({ query: z.string().trim().min(1).max(200), term: z.string().regex(/^\d{4}(SP|SU|FA)$/).nullish().transform((term) => term ?? undefined) }).strict();
+const SearchArguments = z.object({ query: z.string().trim().min(1).max(200), term: z.string().regex(/^\d{4}(SP|SU|FA|S1|S2)$/).nullish().transform((term) => term ?? undefined) }).strict();
 
 export const PLANNING_AGENT_TOOLS: OpenRouterTool[] = [
   ...HISTORICAL_AGENT_TOOLS,
   { type: "function", function: { name: "list_rooms", description: "Read stored room inventory. This does not establish availability.", strict: true, parameters: { type: "object", properties: {}, required: [], additionalProperties: false } } },
   { type: "function", function: { name: "preview_semester_plan", description: "Preview the server-bound CSV attachment against the loaded schedule. Takes no arguments. Read-only draft; never reserves rooms or verifies live coverage.", strict: true, parameters: { type: "object", properties: {}, required: [], additionalProperties: false } } },
-  { type: "function", function: { name: "search_courses", description: "Search stored courses by Class Number, course code or topic. Use null for an unspecified term; ask for a term when several sections match.", strict: true, parameters: { type: "object", properties: { query: { type: "string", minLength: 1, maxLength: 200 }, term: { type: ["string", "null"], pattern: "^[0-9]{4}(SP|SU|FA)$" } }, required: ["query", "term"], additionalProperties: false } } },
+  { type: "function", function: { name: "search_courses", description: "Search stored courses by Class Number, course code or topic. Use null for an unspecified term; ask for a term when several sections match.", strict: true, parameters: { type: "object", properties: { query: { type: "string", minLength: 1, maxLength: 200 }, term: { type: ["string", "null"], pattern: "^[0-9]{4}(SP|SU|FA|S1|S2)$" } }, required: ["query", "term"], additionalProperties: false } } },
   { type: "function", function: { name: "review_conflicts", description: "Read actual overlapping dates and source evidence for administrator review.", strict: true, parameters: { type: "object", properties: {}, required: [], additionalProperties: false } } },
   { type: "function", function: { name: "room_statistics", description: "Read recorded room capacity, building, features and missing location data.", strict: true, parameters: { type: "object", properties: {}, required: [], additionalProperties: false } } },
 ];
 
 export interface PlanningAssistantDependencies {
+  capability?: AgentCapability;
   authorize: () => Promise<unknown>;
   listRooms: () => Promise<PlannerRoom[]>;
   preview: (requests: SemesterRequest[], policy?: "balanced" | "continuity" | "teaching-continuity" | "historical-evidence") => Promise<SemesterPreview>;
@@ -116,6 +118,7 @@ export async function runPlanningAssistant(input: PlanningAssistantInput, deps: 
   const parsed = PlanningAssistantBody.safeParse(input);
   if (!parsed.success) throw new ServiceError("Invalid assistant request. Provide a message up to 4,000 characters and an optional CSV up to 100 KB.", 400);
   const body = parsed.data;
+  if (deps.capability === "faculty-read" && (body.csv || body.action === "plan")) throw new ServiceError("Semester planning requires scheduling staff permission. Faculty accounts can query public records.", 403);
   if (body.action === "history" && !HistoricalSearchArguments.safeParse({ query: body.message, beforeTerm: body.term ?? null }).success) throw new ServiceError("Enter a teaching-history query up to 200 characters.", 400);
   if (body.action === "search" && !SearchArguments.safeParse({ query: body.message, term: body.term }).success) {
     throw new ServiceError("Enter a search query up to 200 characters.", 400);
@@ -144,6 +147,7 @@ export async function runPlanningAssistant(input: PlanningAssistantInput, deps: 
   });
   const execute = async (tool: ReturnType<typeof parseTool>) => {
     await authorize(deps);
+    if (!agentToolAllowed(deps.capability, tool.name)) throw new ServiceError("This Agent tool requires scheduling staff permission.", 403);
     try {
       let summary: unknown;
       if (tool.name === "search_teaching_evidence") {
@@ -254,7 +258,7 @@ export async function runPlanningAssistant(input: PlanningAssistantInput, deps: 
   const ids = new Set<string>();
   for (let round = 0; round < 4; round++) {
     let response: OpenRouterMessage;
-    try { response = await deps.model.complete(messages, PLANNING_AGENT_TOOLS); }
+    try { response = await deps.model.complete(messages, PLANNING_AGENT_TOOLS.filter((tool) => agentToolAllowed(deps.capability, tool.function.name))); }
     catch (error) {
       throw new ServiceError(error instanceof OpenRouterError ? error.message : "The model provider could not complete the request. No tools fallback was run.", 502);
     }
@@ -267,6 +271,7 @@ export async function runPlanningAssistant(input: PlanningAssistantInput, deps: 
     const tools = calls.map((call) => {
       if (ids.has(call.id)) throw new ServiceError("The model repeated a tool call identifier.", 502);
       ids.add(call.id);
+      if (!agentToolAllowed(deps.capability, call.function.name)) throw new ServiceError("This Agent tool requires scheduling staff permission.", 403);
       const tool = parseTool(call);
       if (tool.name === "preview_semester_plan" && !attachedRequests) {
         throw new ServiceError("A preview tool requires an attached CSV. Attach the CSV draft and try again.", 502);

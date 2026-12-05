@@ -3,6 +3,8 @@ import { prisma } from "@/lib/prisma";
 import type { RoomRecord, RoomStatistics, CourseSearchResult } from "@/lib/scheduling-records";
 import { normalizeRoomName, toDateString } from "@/lib/scheduling";
 import { ServiceError } from "./errors";
+import { departmentTableProvenance } from "@/lib/source-provenance";
+import { PreferredTimeWindows } from "@/lib/instructor-time-preferences";
 
 const text = z.string().trim().min(1).max(160);
 const optionalText = z.string().trim().max(500).nullable().optional();
@@ -12,7 +14,7 @@ const recordedDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((date) => {
   return Number.isFinite(value.getTime()) && value.toISOString().slice(0, 10) === date && date <= new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York" }).format(new Date());
 }, "Use a valid date that is not in the future.");
 export const RecordChange = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("instructor"), id: text.optional(), name: text, email: z.string().email().nullable().optional(), preferredRoomIds: list, preferredBuilding: optionalText, requiredFeatures: list, notes: z.string().trim().max(2000).nullable().optional(), uncStartDate: recordedDate.nullable().optional(), affiliationSource: optionalText, confirmAffiliation: z.boolean().optional() }).strict(),
+  z.object({ kind: z.literal("instructor"), id: text.optional(), name: text, email: z.string().email().nullable().optional(), preferredRoomIds: list, preferredBuilding: optionalText, preferredTimeWindows: PreferredTimeWindows.optional(), requiredFeatures: list, notes: z.string().trim().max(2000).nullable().optional(), uncStartDate: recordedDate.nullable().optional(), affiliationSource: optionalText, confirmAffiliation: z.boolean().optional() }).strict(),
   z.object({ kind: z.literal("room"), id: text, building: optionalText, location: optionalText, capacity: z.number().int().min(0).max(10000), features: list }).strict(),
   z.object({ kind: z.literal("link-instructor"), courseId: text, instructorId: text.nullable() }).strict(),
   z.object({ kind: z.literal("history"), id: text.optional(), instructorId: text, roomId: text, term: z.string().regex(/^\d{4}(SP|SU|FA)$/), classNumber: z.string().regex(/^\d{1,10}$/).nullable().optional(), courseLabel: text, preferenceSatisfied: z.boolean().nullable(), courseCode: text.nullable().optional(), courseTopic: text.nullable().optional(), evidenceSource: optionalText, verified: z.boolean().optional() }).strict(),
@@ -102,7 +104,7 @@ export async function roomStatistics(): Promise<RoomStatistics> {
 
 export async function searchCourses(query: string, term?: string): Promise<CourseSearchResult> {
   const q = query.trim();
-  if (!q || q.length > 200 || (term && !/^\d{4}(SP|SU|FA)$/.test(term))) throw new ServiceError("Enter a course code, topic or Class Number, with an optional term such as 2026FA.", 400);
+  if (!q || q.length > 200 || (term && !/^\d{4}(SP|SU|FA|S1|S2)$/.test(term))) throw new ServiceError("Enter a course code, topic or Class Number, with an optional term such as 2026FA.", 400);
   const identity = /^([a-z]{2,8})\s*(\d{1,4}[a-z]?)(?:[.\-\s]+(\d{1,4}))?$/i.exec(q);
   const codeVariants = identity ? [`${identity[1].toUpperCase()} ${identity[2].toUpperCase()}`, `${identity[1].toUpperCase()}${identity[2].toUpperCase()}`] : [];
   const codeFilters = codeVariants.map((code) => ({ code: { equals: code, mode: "insensitive" as const }, ...(identity?.[3] ? { section: identity[3] } : {}) }));
@@ -119,7 +121,11 @@ export async function searchCourses(query: string, term?: string): Promise<Cours
     id: course.id, term: course.term, classNumber: course.classNumber, code: course.code, section: course.section, title: course.title,
     instructor: course.instructor?.name ?? course.instructorName, instructorId: course.instructorId, enrollment: course.expectedEnrollment,
     aliases: course.sourceIdentities.map((alias) => ({ term: alias.term, classNumber: alias.classNumber, code: alias.code, section: alias.section, source: alias.system })),
-    meetings: course.meetings.map((meeting) => ({ room: meeting.room?.name ?? null, days: meeting.days, startMinute: meeting.startMinute, endMinute: meeting.endMinute,
-      from: toDateString(meeting.startDate), to: toDateString(meeting.endDate), source: meeting.source, exactDates: meeting.meetingDates.length })),
+    meetings: course.meetings.map((meeting) => {
+      const sourceImport = departmentTableProvenance(meeting.sourceImport);
+      return { room: meeting.room?.name ?? null, days: meeting.days, startMinute: meeting.startMinute, endMinute: meeting.endMinute,
+        from: toDateString(meeting.startDate), to: toDateString(meeting.endDate), source: meeting.source, exactDates: meeting.meetingDates.length,
+        ...(sourceImport ? { sourceImport } : {}) };
+    }),
   })) };
 }

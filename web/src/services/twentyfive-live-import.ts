@@ -1,11 +1,13 @@
 // FR-9 / FR-10: pull rooms and course meetings from 25Live into our database.
-import type { Prisma, Room } from "@prisma/client";
+import { Prisma, type Room } from "@prisma/client";
 import { getTwentyFiveLiveClient } from "@/integrations/twentyfive-live";
 import { mapReservation, mapSpace } from "@/integrations/twentyfive-live/map";
 import { prisma } from "@/lib/prisma";
 import { configuredRooms } from "@/lib/rooms";
 import type { TwentyFiveLiveClient, TwentyFiveLiveEvent } from "@/integrations/twentyfive-live/types";
-import { normalizeRoomName, parseTime, weekdayOf } from "@/lib/scheduling";
+import { normalizeRoomName, parseTime, toDateString, weekdayOf } from "@/lib/scheduling";
+import { planDifferences, type PlanSlot } from "@/lib/plan";
+import { slotOf } from "./planner";
 import { describeChanges } from "./changes";
 import { courseLabel } from "./labels";
 import { recordSync } from "./sync-runs";
@@ -20,6 +22,10 @@ export interface ImportResult {
   unchanged: number;
   /** Meetings an admin edited here; left alone unless `overwrite` is set. */
   keptLocal: string[];
+  /** A sourced 25Live snapshot now has a local plan exactly as planned. */
+  landed: string[];
+  /** Local plan-only rows unambiguously linked to a sourced 25Live meeting. */
+  matchedPlans: string[];
   /** Meetings we imported before that 25Live no longer returns. Not deleted unless `prune` is set. */
   missing: string[];
   /** Non-course bookings (meetings, events, exams), one per date, when the source has them. */
@@ -32,9 +38,13 @@ export interface ImportResult {
 }
 
 export interface ImportOptions { term?: string; overwrite?: boolean; prune?: boolean }
+type ImportedSource = "TWENTYFIVE_LIVE" | "DEPARTMENT_TABLE";
 export interface ImportContext {
   /** Internal CSV scope, never forwarded from the ordinary sync request body. */
   calendarYear?: number;
+  /** Internal validated CSV metadata, never a client-selected source or authority. */
+  sourceSystem?: ImportedSource;
+  sourceSnapshot?: { kind: "department_table"; filename: string; digest: string; importedAt: string; rowsByExternalId: Record<string, number[]> };
   onImported?: (db: Prisma.TransactionClient, result: ImportResult) => Promise<void>;
 }
 export async function importFrom25Live(options: ImportOptions = {}): Promise<ImportResult> {
@@ -43,11 +53,14 @@ export async function importFrom25Live(options: ImportOptions = {}): Promise<Imp
 
 /** The upload path supplies an already validated in-memory snapshot, never an environment/API client. */
 export async function importTwentyFiveLiveClient(client: TwentyFiveLiveClient, options: ImportOptions = {}, context: ImportContext = {}): Promise<ImportResult> {
+  const system = context.sourceSystem ?? "TWENTYFIVE_LIVE";
+  const sourceLabel = system === "DEPARTMENT_TABLE" ? "Department table" : "25Live";
+  if ((system === "DEPARTMENT_TABLE") !== Boolean(context.sourceSnapshot)) throw new Error("Department table imports require their validated source provenance.");
   const scope = context.calendarYear === undefined ? null : {
     from: new Date(`${context.calendarYear}-01-01T00:00:00Z`), to: new Date(`${context.calendarYear + 1}-01-01T00:00:00Z`),
   };
   return recordSync(
-    "TWENTYFIVE_LIVE",
+    system,
     async () => {
       const [spaces, reservations] = await Promise.all([client.listSpaces(), client.listReservations(options.term)]);
       const result: ImportResult = {
@@ -57,6 +70,8 @@ export async function importTwentyFiveLiveClient(client: TwentyFiveLiveClient, o
         updated: [],
         unchanged: 0,
         keptLocal: [],
+        landed: [],
+        matchedPlans: [],
         missing: [],
         bookings: { created: 0, updated: 0, unchanged: 0, missing: 0 },
         notes: (await client.notes?.()) ?? [],
@@ -67,7 +82,7 @@ export async function importTwentyFiveLiveClient(client: TwentyFiveLiveClient, o
       // Parse the complete batch before writing. Identity ambiguity aborts the transaction below.
       const imported = reservations.map((raw) => {
         try { return mapReservation(raw); }
-        catch (error) { throw new Error(`25Live reservation ${raw.reservation_id}: ${(error as Error).message}`); }
+        catch (error) { throw new Error(`${sourceLabel} reservation ${raw.reservation_id}: ${(error as Error).message}`); }
       });
       const batchIdentities = new Map<string, string>();
       for (const meeting of imported) {
@@ -98,7 +113,7 @@ export async function importTwentyFiveLiveClient(client: TwentyFiveLiveClient, o
 
         const groups = new Map<string, { course: Awaited<ReturnType<typeof resolveCourse>>; meetings: ImportedMeeting[] }>();
         for (const meeting of imported) {
-          const course = await resolveCourse(db, meeting, Boolean(scope && !options.overwrite));
+          const course = await resolveCourse(db, meeting, !options.overwrite, system);
           const group = groups.get(course.id) ?? { course, meetings: [] };
           group.meetings.push(meeting);
           groups.set(course.id, group);
@@ -112,13 +127,13 @@ export async function importTwentyFiveLiveClient(client: TwentyFiveLiveClient, o
             await db.course.update({ where: { id: course.id }, data: { expectedEnrollment: Math.max(...meetings.map((meeting) => meeting.expectedEnrollment)) } });
           }
           const aliases = await db.courseSourceIdentity.findMany({
-            where: { system: "TWENTYFIVE_LIVE", externalId: { in: meetings.map((item) => reservationIdentity(item.term, item.externalId)) } },
+            where: { system, externalId: { in: meetings.map((item) => reservationIdentity(item.term, item.externalId)) } },
           });
           const slots = meetings.map((r) => {
             const room = r.spaceId === null ? null : roomBySpace.get(r.spaceId);
             if (r.spaceId !== null && !room) throw new Error(`25Live meeting ${r.externalId} refers to an unknown room.`);
             return {
-              roomId: room?.id ?? null, days: r.days, startMinute: r.startMinute, endMinute: r.endMinute,
+              roomId: room?.id ?? null, campusRoom: null, days: r.days, startMinute: r.startMinute, endMinute: r.endMinute,
               startDate: r.startDate, endDate: r.endDate, meetingDates: r.meetingDates, excludedDates: [],
             };
           });
@@ -131,33 +146,54 @@ export async function importTwentyFiveLiveClient(client: TwentyFiveLiveClient, o
             const slot = slots[index];
             const existing = stored.find((item) => item.id === matches.get(r.externalId));
             const label = courseLabel(course);
+            const roomName = slot.roomId ? [...roomBySpace.values()].find((room) => room.id === slot.roomId)?.name ?? null : null;
+            const live: PlanSlot = { roomName, days: slot.days, startMinute: slot.startMinute, endMinute: slot.endMinute,
+              startDate: toDateString(slot.startDate), endDate: toDateString(slot.endDate) };
+            const liveJson = live as unknown as Prisma.InputJsonValue;
             if (existing?.source === "LOCAL" && !options.overwrite) {
               seen.push(existing.id);
-              await saveReservationAlias(db, course.id, existing.id, r);
-              result.keptLocal.push(label);
+              await saveReservationAlias(db, course.id, existing.id, r, system);
+              if (system === "TWENTYFIVE_LIVE") {
+                const linked = existing.externalId === null;
+                if (!planDifferences(slotOf(existing), live).length) {
+                  await db.meeting.update({ where: { id: existing.id }, data: { ...slot,
+                    externalId: existing.externalId ?? r.externalId, source: system, planStatus: "IN_25LIVE", live: liveJson,
+                    sourceImport: snapshotProvenance(context, r.externalId), lastSyncedAt: new Date() } });
+                  if (existing.planStatus !== "IN_25LIVE") await db.changeLog.create({ data: { meetingId: existing.id,
+                    field: "status", oldValue: existing.planStatus ?? "DRAFT", newValue: "IN_25LIVE", changedBy: sourceLabel, source: system } });
+                  result.landed.push(label);
+                } else {
+                  await db.meeting.update({ where: { id: existing.id }, data: { externalId: existing.externalId ?? r.externalId,
+                    live: liveJson, lastSyncedAt: new Date() } });
+                  result.keptLocal.push(label);
+                }
+                if (linked) result.matchedPlans.push(label);
+              } else result.keptLocal.push(label);
               continue;
             }
-            const roomName = slot.roomId ? [...roomBySpace.values()].find((room) => room.id === slot.roomId)?.name ?? null : null;
+            const sourcePlan = system === "TWENTYFIVE_LIVE"
+              ? { planStatus: "IN_25LIVE" as const, live: liveJson }
+              : { planStatus: "DRAFT" as const };
             const changes = existing ? describeChanges({ ...existing, roomName: existing.room?.name ?? null }, { ...slot, roomName }) : [];
             if (existing) {
               if (existing.startDate.getTime() !== slot.startDate.getTime() || existing.endDate.getTime() !== slot.endDate.getTime() ||
                   existing.meetingDates.join() !== slot.meetingDates.join() || existing.excludedDates.length) {
                 await db.changeLog.create({ data: {
                   meetingId: existing.id, field: "dates", oldValue: JSON.stringify({ from: existing.startDate, to: existing.endDate, dates: existing.meetingDates, excluded: existing.excludedDates }),
-                  newValue: JSON.stringify({ from: slot.startDate, to: slot.endDate, dates: slot.meetingDates }), changedBy: "25Live", source: "TWENTYFIVE_LIVE",
+                  newValue: JSON.stringify({ from: slot.startDate, to: slot.endDate, dates: slot.meetingDates }), changedBy: sourceLabel, source: system,
                 } });
                 result.updated.push(label);
               } else if (changes.length) result.updated.push(label);
               else result.unchanged++;
-              if (changes.length) await db.changeLog.createMany({ data: changes.map((change) => ({ ...change, meetingId: existing.id, changedBy: "25Live", source: "TWENTYFIVE_LIVE" as const })) });
-              await db.meeting.update({ where: { id: existing.id }, data: { ...slot, source: "TWENTYFIVE_LIVE", lastSyncedAt: new Date() } });
+              if (changes.length) await db.changeLog.createMany({ data: changes.map((change) => ({ ...change, meetingId: existing.id, changedBy: sourceLabel, source: system })) });
+              await db.meeting.update({ where: { id: existing.id }, data: { ...slot, ...sourcePlan, source: system, sourceImport: snapshotProvenance(context, r.externalId), lastSyncedAt: new Date() } });
               // Keep the old ID as well as the new source ID when a room or time changes.
-              if (existing.externalId) await saveReservationAlias(db, course.id, existing.id, { ...r, externalId: existing.externalId });
-              await saveReservationAlias(db, course.id, existing.id, r);
+              if (existing.externalId) await saveReservationAlias(db, course.id, existing.id, { ...r, externalId: existing.externalId }, system);
+              await saveReservationAlias(db, course.id, existing.id, r, system);
               seen.push(existing.id);
             } else {
-              const created = await db.meeting.create({ data: { ...slot, courseId: course.id, externalId: r.externalId, source: "TWENTYFIVE_LIVE", lastSyncedAt: new Date() } });
-              await saveReservationAlias(db, course.id, created.id, r);
+              const created = await db.meeting.create({ data: { ...slot, ...sourcePlan, courseId: course.id, externalId: r.externalId, source: system, sourceImport: snapshotProvenance(context, r.externalId), lastSyncedAt: new Date() } });
+              await saveReservationAlias(db, course.id, created.id, r, system);
               seen.push(created.id);
               result.created.push(label);
             }
@@ -166,7 +202,7 @@ export async function importTwentyFiveLiveClient(client: TwentyFiveLiveClient, o
 
         const stale = await db.meeting.findMany({
           where: {
-            ...(options.prune ? { externalId: { not: null } } : { source: "TWENTYFIVE_LIVE" }),
+            ...(options.prune ? { externalId: { not: null }, source: system } : { source: system }),
             id: { notIn: seen },
             ...(options.term ? { course: { term: options.term } } : {}),
             ...(scope ? { startDate: { lt: scope.to }, endDate: { gte: scope.from } } : {}),
@@ -176,10 +212,10 @@ export async function importTwentyFiveLiveClient(client: TwentyFiveLiveClient, o
         if (options.prune) {
           await db.meeting.deleteMany({ where: { id: { in: stale.map((meeting) => meeting.id) } } });
           // Restrict cleanup to the imported source's courses; preserve user-created empty courses.
-          await db.course.deleteMany({ where: { meetings: { none: {} }, sourceIdentities: { some: { system: "TWENTYFIVE_LIVE" } }, ...(options.term ? { term: options.term } : {}) } });
+          await db.course.deleteMany({ where: { meetings: { none: {} }, sourceIdentities: { some: { system } }, ...(options.term ? { term: options.term } : {}) } });
           result.pruned.meetings = stale.length;
         } else result.missing = stale.map((meeting) => courseLabel(meeting.course));
-        if (events) await importBookings(db, events, roomBySpace, result, options.prune ?? false, scope);
+        if (events) await importBookings(db, events, roomBySpace, result, options.prune ?? false, scope, system, context);
         await context.onImported?.(db, result);
       }, { isolationLevel: "Serializable", maxWait: 10000, timeout: 60000 });
       return result;
@@ -188,15 +224,29 @@ export async function importTwentyFiveLiveClient(client: TwentyFiveLiveClient, o
       ok: r.errors.length === 0,
       message:
         `${r.created.length} created, ${r.updated.length} updated, ${r.unchanged} unchanged, ${r.keptLocal.length} kept local, ` +
+        `${r.landed.length} requested changes now in the 25Live snapshot, ${r.matchedPlans.length} planned sections linked, ` +
         `${r.bookings.created + r.bookings.updated + r.bookings.unchanged} bookings, ${r.errors.length} errors`,
     }),
   );
 }
 
-async function resolveCourse(db: Prisma.TransactionClient, meeting: ImportedMeeting, protectLocalCourse = false) {
+function snapshotProvenance(context: ImportContext, externalId: string): Prisma.InputJsonValue | typeof Prisma.DbNull {
+  if (!context.sourceSnapshot) return Prisma.DbNull;
+  const { kind, filename, digest, importedAt, rowsByExternalId } = context.sourceSnapshot;
+  const sourceRowNumbers = rowsByExternalId[externalId];
+  if (!sourceRowNumbers?.length) throw new Error("The department table row mapping is missing. No partial import was accepted.");
+  return { kind, filename, digest, importedAt, sourceRowNumbers };
+}
+
+async function resolveCourse(db: Prisma.TransactionClient, meeting: ImportedMeeting, protectLocalCourse = false, system: ImportedSource = "TWENTYFIVE_LIVE") {
   const identities = sectionIdentities(meeting);
   const aliases = await db.courseSourceIdentity.findMany({
-    where: { system: "TWENTYFIVE_LIVE", externalId: { in: identities.map((identity) => identity.externalId) } },
+    where: system === "DEPARTMENT_TABLE" ? { OR: [
+      { system, externalId: { in: identities.map((identity) => identity.externalId) } },
+      // Class Numbers are scoped to the same UNC term across approved source formats.
+      // A known combined-section alias must trigger review rather than create a duplicate course.
+      { term: meeting.term, classNumber: { in: identities.flatMap((identity) => identity.classNumber ? [identity.classNumber] : []) } },
+    ] } : { system, externalId: { in: identities.map((identity) => identity.externalId) } },
   });
   const existing = await db.course.findMany({
     where: { OR: [
@@ -220,24 +270,24 @@ async function resolveCourse(db: Prisma.TransactionClient, meeting: ImportedMeet
     : await db.course.create({ data });
   for (const identity of identities) {
     await db.courseSourceIdentity.upsert({
-      where: { system_externalId: { system: "TWENTYFIVE_LIVE", externalId: identity.externalId } },
-      create: { ...identity, courseId: course.id, system: "TWENTYFIVE_LIVE" },
+      where: { system_externalId: { system, externalId: identity.externalId } },
+      create: { ...identity, courseId: course.id, system },
       update: { courseId: course.id, ...identity },
     });
   }
   return course;
 }
 
-async function saveReservationAlias(db: Prisma.TransactionClient, courseId: string, meetingId: string, meeting: ImportedMeeting) {
+async function saveReservationAlias(db: Prisma.TransactionClient, courseId: string, meetingId: string, meeting: ImportedMeeting, system: ImportedSource = "TWENTYFIVE_LIVE") {
   const externalId = reservationIdentity(meeting.term, meeting.externalId);
-  const existing = await db.courseSourceIdentity.findUnique({ where: { system_externalId: { system: "TWENTYFIVE_LIVE", externalId } } });
+  const existing = await db.courseSourceIdentity.findUnique({ where: { system_externalId: { system, externalId } } });
   if (existing && (existing.courseId !== courseId || (existing.meetingId && existing.meetingId !== meetingId))) {
     throw new Error("The source reservation is already mapped to another course meeting. Review the identities before importing.");
   }
   const data = { courseId, meetingId, term: meeting.term, classNumber: meeting.classNumber, code: meeting.code, section: meeting.section };
   await db.courseSourceIdentity.upsert({
-    where: { system_externalId: { system: "TWENTYFIVE_LIVE", externalId } },
-    create: { ...data, system: "TWENTYFIVE_LIVE", externalId },
+    where: { system_externalId: { system, externalId } },
+    create: { ...data, system, externalId },
     update: data,
   });
 }
@@ -253,6 +303,8 @@ async function importBookings(
   result: ImportResult,
   prune: boolean,
   scope: { from: Date; to: Date } | null = null,
+  system: ImportedSource = "TWENTYFIVE_LIVE",
+  context: ImportContext = {},
 ) {
   const now = new Date();
   const rows: Prisma.RoomReservationCreateManyInput[] = [];
@@ -270,13 +322,14 @@ async function importBookings(
       endMinute: parseTime(e.end_time),
       startDate: date,
       endDate: date,
-      source: "TWENTYFIVE_LIVE",
+      source: system,
+      sourceImport: snapshotProvenance(context, e.external_id),
       externalId: e.external_id,
       lastSyncedAt: now,
     });
   }
 
-  const existing = await db.roomReservation.findMany({ where: { source: "TWENTYFIVE_LIVE", ...(scope ? { startDate: { gte: scope.from, lt: scope.to } } : {}) } });
+  const existing = await db.roomReservation.findMany({ where: { source: system, ...(scope ? { startDate: { gte: scope.from, lt: scope.to } } : {}) } });
   const key = (r: { roomId: string; externalId: string }) => `${r.roomId}|${r.externalId}`;
   const byKey = new Map(existing.map((r) => [key(r), r]));
   const seen = new Set(rows.map(key));
@@ -291,7 +344,7 @@ async function importBookings(
     ...(prune ? [db.roomReservation.deleteMany({ where: { id: { in: gone.map((r) => r.id) } } })] : []),
     db.roomReservation.createMany({ data: rows.filter((row) => !byKey.has(key(row))), skipDuplicates: true }),
     ...changed.map((row) => db.roomReservation.update({ where: { id: byKey.get(key(row))!.id }, data: row })),
-    db.roomReservation.updateMany({ where: { source: "TWENTYFIVE_LIVE", ...(scope ? { id: { in: existing.filter((row) => seen.has(key(row))).map((row) => row.id) } } : {}) }, data: { lastSyncedAt: now } }),
+    db.roomReservation.updateMany({ where: { source: system, ...(scope ? { id: { in: existing.filter((row) => seen.has(key(row))).map((row) => row.id) } } : {}) }, data: { lastSyncedAt: now } }),
   ]);
   result.bookings = {
     created: rows.filter((row) => !byKey.has(key(row))).length,

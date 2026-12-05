@@ -2,7 +2,8 @@
 
 import { useRouter } from "next/navigation";
 import dynamic from "next/dynamic";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { noopSubscribe } from "@/lib/client-ready";
 import type { ConflictGroup } from "@/lib/schedule-data";
 import {
   buildingName,
@@ -21,6 +22,7 @@ import {
 import { formatTimeRange, type Weekday } from "@/lib/scheduling";
 import BookingDialog, { type BookingDialogState } from "./BookingDialog";
 import ProblemsPanel, { type CapacityProblem } from "./ProblemsPanel";
+import type { CalendarMismatch } from "@/lib/schedule-data";
 import ResolveDialog from "./ResolveDialog";
 import RoomTimeline from "./RoomTimeline";
 import type { CalendarItem } from "./ScheduleCalendar";
@@ -63,17 +65,22 @@ export default function ScheduleExplorer({
   items,
   range,
   canEdit,
+  canBook = canEdit,
   conflictGroups,
   capacityIssues,
+  calendarMismatches = [],
 }: {
   rooms: ExplorerRoom[];
   items: CalendarItem[];
   canEdit: boolean;
+  canBook?: boolean;
   conflictGroups: ConflictGroup[];
   capacityIssues: CapacityProblem[];
+  calendarMismatches?: CalendarMismatch[];
   /** Dates checked for "every week" searches (inclusive, YYYY-MM-DD). */
   range: { from: string; to: string };
 }) {
+  const isClient = useSyncExternalStore(noopSubscribe, () => true, () => false);
   const [text, setText] = useState("");
   // Edits made in the controls, on top of what the text says. Typing in the box starts over.
   const [overrides, setOverrides] = useState<Partial<SearchQuery>>({});
@@ -150,8 +157,10 @@ export default function ScheduleExplorer({
     setMessages(lines);
     router.refresh();
   };
+  const canManageItem = (item: CalendarItem) => canEdit || (canBook && item.kind === "reservation" && item.edit.source === "LOCAL" && item.edit.canManage === true);
   const actions: ScheduleActions = {
     canEdit,
+    canManageItem,
     editBooking: (item) =>
       setBookingDialog({
         editingId: item.id,
@@ -181,7 +190,7 @@ export default function ScheduleExplorer({
       if (group) setResolving(group);
       return Boolean(group);
     },
-    seriesIds: (item) => items.filter((i) => i.kind === "reservation" && i.edit.seriesKey === item.edit.seriesKey).map((i) => i.id),
+    seriesIds: (item) => items.filter((i) => i.kind === "reservation" && i.edit.seriesKey === item.edit.seriesKey && canManageItem(i)).map((i) => i.id),
   };
   const newBooking = () => {
     setOpen(false);
@@ -247,7 +256,7 @@ export default function ScheduleExplorer({
   return (
     <ScheduleActionsContext.Provider value={actions}>
     <div className="space-y-4">
-      <ProblemsPanel conflicts={conflictGroups} capacityIssues={capacityIssues} canEdit={canEdit} onResolve={setResolving} />
+      <ProblemsPanel conflicts={conflictGroups} capacityIssues={capacityIssues} calendarMismatches={calendarMismatches} canEdit={canEdit} onResolve={setResolving} />
       {messages.length > 0 && (
         <div role="status" className="flex items-start justify-between gap-3 rounded border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900">
           <ul className="space-y-0.5">
@@ -273,8 +282,10 @@ export default function ScheduleExplorer({
             name="roomSearch"
             autoComplete="off"
             type="search"
+            disabled={!isClient}
             value={text}
             onFocus={() => { if (suppressFocusOpen.current) suppressFocusOpen.current = false; else setOpen(true); }}
+            onClick={() => setOpen(true)}
             onChange={(e) => {
               setText(e.target.value);
               setOverrides({});
@@ -285,7 +296,7 @@ export default function ScheduleExplorer({
             className="ui-field"
             aria-controls="room-search-panel"
           />
-          {canEdit && (
+          {canBook && (
             <button type="button" onClick={newBooking} className="ui-button ui-button-primary">
               Reserve a room
             </button>
@@ -441,6 +452,7 @@ export default function ScheduleExplorer({
                 )}
                 <button
                   type="button"
+                  onMouseDown={(event) => event.preventDefault()}
                   onClick={() => closeSearch(true)}
                   className="text-zinc-600 underline underline-offset-2"
                 >

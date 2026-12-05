@@ -5,6 +5,15 @@ generator client {
   provider = "prisma-client-js"
 }
 
+// Short-lived SAML request, replay and browser-binding records. No assertions or credentials.
+model SamlTransientState {
+  key       String   @id @db.VarChar(200)
+  value     String
+  expiresAt DateTime
+
+  @@index([expiresAt])
+}
+
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
@@ -25,16 +34,26 @@ enum DataSource {
   LOCAL
   TWENTYFIVE_LIVE
   GOOGLE_CALENDAR
+  DEPARTMENT_TABLE
 }
 
 enum ExternalSystem {
   TWENTYFIVE_LIVE
   GOOGLE_CALENDAR
+  DEPARTMENT_TABLE
 }
 
 enum ReservationStatus {
   ACTIVE
   CANCELLED
+}
+
+/// Where a planned meeting stands with 25Live (the planner's Status column).
+enum PlanStatus {
+  DRAFT
+  CONFIRMED
+  CHANGE_REQUESTED
+  IN_25LIVE
 }
 
 enum SyncStatus {
@@ -159,6 +178,8 @@ model InstructorProfile {
   email             String? @unique
   preferredRoomIds  String[] @default([])
   preferredBuilding String?
+  /// Advisory local-time weekday windows; fixed course times are never moved automatically.
+  preferredTimeWindows Json @default("[]")
   requiredFeatures  String[] @default([])
   notes             String?
   /// A confirmed affiliation date, never inferred from email or first login.
@@ -229,6 +250,9 @@ model Meeting {
   courseId      String
   room          Room?       @relation(fields: [roomId], references: [id], onDelete: SetNull)
   roomId        String?
+  /// Planner: a campus classroom outside our buildings that is pre-assigned to this course every term
+  /// (e.g. "Carroll 0111"). Only set when roomId is null; null with no roomId means the Registrar assigns one.
+  campusRoom    String?
   days          Weekday[]
   /// Minutes after midnight, local time (e.g. 9:05 -> 545).
   startMinute   Int
@@ -239,9 +263,19 @@ model Meeting {
   meetingDates  String[]    @default([])
   excludedDates String[]    @default([])
   source        DataSource  @default(LOCAL)
+  /// Approved department CSV snapshot metadata; raw file contents are not stored here.
+  sourceImport  Json?
   externalId    String?     @unique // reservation ID in 25Live, if imported
   googleEventId String? // recurring event ID on the department Google Calendar
   lastSyncedAt  DateTime?
+  /// Planner: where this meeting stands with 25Live, and a free-text note.
+  planStatus    PlanStatus  @default(DRAFT)
+  planNote      String?
+  /// When a change request was last prepared for the Registrar.
+  requestedAt   DateTime?
+  /// The meeting as 25Live last had it ({ roomName, days, startMinute, endMinute, startDate, endDate }),
+  /// so a plan edited here can be compared with 25Live. Null if 25Live doesn't have it.
+  live          Json?
   changes       ChangeLog[]
   sourceIdentities CourseSourceIdentity[]
   createdAt     DateTime    @default(now())
@@ -266,6 +300,8 @@ model RoomReservation {
   startDate     DateTime          @db.Date
   endDate       DateTime          @db.Date
   source        DataSource        @default(GOOGLE_CALENDAR)
+  /// Approved department CSV snapshot metadata; raw file contents are not stored here.
+  sourceImport  Json?
   externalId    String // Google Calendar event ID (one event can book several rooms), or local-<id> for bookings made here
   status        ReservationStatus @default(ACTIVE)
   createdBy     String? // who booked it in this app

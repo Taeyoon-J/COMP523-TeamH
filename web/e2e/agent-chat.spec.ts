@@ -45,6 +45,51 @@ async function openChat(page: Page) {
   return panel;
 }
 
+test("the composer waits for connection readiness before accepting a draft", async ({ page, request }) => {
+  const answer = await courseFixture(request);
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const calls: ChatRequest[] = [];
+  await page.route("**/api/planning/assistant", async (route) => {
+    if (route.request().method() === "GET") {
+      await pending;
+      return route.fulfill({ json: { mode: "model", model: TEST_MODEL } });
+    }
+    calls.push(route.request().postDataJSON());
+    return route.fulfill({ json: answer });
+  });
+  const panel = await openChat(page);
+  const input = panel.getByLabel("Your request", { exact: true });
+  const tools = panel.locator("details.assistant-tools");
+  try {
+    await expect(input).toBeDisabled();
+    await expect(panel.getByRole("button", { name: "Find a course", exact: true })).toBeDisabled();
+    await expect(panel.getByRole("button", { name: "Send", exact: true })).toBeDisabled();
+    await expect(tools).toHaveAttribute("inert", "");
+    // An actual pointer click must not open the native disclosure before React is ready.
+    await tools.locator(":scope > summary").scrollIntoViewIfNeeded();
+    const summary = await tools.locator(":scope > summary").boundingBox();
+    expect(summary).not.toBeNull();
+    await page.mouse.click(summary!.x + summary!.width / 2, summary!.y + summary!.height / 2);
+    await expect(tools).not.toHaveAttribute("open", "");
+  } finally { release(); }
+  await expect(input).toBeEnabled();
+  await expect(tools).not.toHaveAttribute("inert", "");
+  await tools.locator(":scope > summary").click();
+  const task = panel.getByLabel("Assistant task", { exact: true });
+  await task.selectOption("history");
+  await expect(task).toHaveValue("history");
+  await expect(tools).toHaveAttribute("open", "");
+  await task.selectOption("chat");
+  const question = "请查 2026FA 的 COMP 211";
+  await input.fill(question);
+  await expect(input).toHaveValue(question);
+  await panel.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(panel.getByRole("heading", { name: /Matching courses/ })).toBeVisible();
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ action: "chat", message: question, history: [] });
+});
+
 test("default chat stays disabled without a model and retains Chinese input and manual tools", async ({ page }) => {
   let posted = false;
   await interceptAssistant(page, async (route) => { posted = true; await route.abort(); }, false);
@@ -59,6 +104,92 @@ test("default chat stays disabled without a model and retains Chinese input and 
   await panel.getByLabel("Assistant task", { exact: true }).selectOption("search");
   await expect(panel.getByRole("button", { name: "Search courses", exact: true })).toBeEnabled();
   expect(posted).toBe(false);
+});
+
+test("guided course lookup collects real input locally and preserves the exact submitted intent in history", async ({ page }) => {
+  const calls: ChatRequest[] = [];
+  await interceptAssistant(page, async (route, body) => {
+    calls.push(body);
+    await route.fulfill({ json: clarificationFixture() });
+  });
+  const panel = await openChat(page);
+  await expect(panel).toContainText("AI configured");
+  await panel.getByRole("button", { name: "Find a course", exact: true }).click();
+  const input = panel.getByLabel("Your request", { exact: true });
+  await expect(input).toHaveValue("");
+  await expect(panel.getByText("Enter a course code, Class Number or topic. Add a term if known.", { exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Send", exact: true })).toBeDisabled();
+  await expect(panel.getByLabel("Your request", { exact: true })).toBeFocused();
+  await expect(panel.getByLabel("Course requests CSV", { exact: true })).toBeHidden();
+  expect(calls).toHaveLength(0);
+  const question = "请查 COMP 211";
+  const submitted = `Find stored courses for: ${question}`;
+  await input.fill(question);
+  await panel.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(panel.getByText("要查询哪个学期？", { exact: true })).toBeVisible();
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).not.toHaveProperty("csv");
+  expect(calls[0].message).toBe(submitted);
+  await expect(panel.getByRole("article", { name: "Turn 1", exact: true }).locator(".assistant-user-message p")).toHaveText(submitted);
+  await expect(panel.locator(".assistant-task-guide")).toBeHidden();
+  await panel.getByRole("button", { name: "2026 年秋季", exact: true }).click();
+  await expect(panel.getByRole("article", { name: "Turn 2", exact: true })).toBeVisible();
+  expect(calls).toHaveLength(2);
+  expect(calls[1].message).toBe("2026FA");
+  expect(calls[1].history[0]).toEqual({ role: "user", content: submitted });
+});
+
+test("switching guided tasks never sends example text and failed retries do not duplicate the task prefix", async ({ page }) => {
+  const calls: ChatRequest[] = [];
+  await interceptAssistant(page, async (route, body) => {
+    calls.push(body);
+    if (calls.length === 1) return route.fulfill({ status: 502, json: { error: "Controlled provider failure; input retained." } });
+    return route.fulfill({ json: clarificationFixture() });
+  });
+  const panel = await openChat(page);
+  const input = panel.getByLabel("Your request", { exact: true });
+  const send = panel.getByRole("button", { name: "Send", exact: true });
+  for (const name of ["Find a room", "Find a course", "Plan rooms", "Explain a conflict"]) {
+    await panel.getByRole("button", { name, exact: true }).click();
+    await expect(input).toHaveValue("");
+    await expect(input).toBeFocused();
+    await expect(send).toBeDisabled();
+    await expect(panel.getByRole("button", { name, exact: true })).toHaveAttribute("aria-pressed", "true");
+    expect(calls).toHaveLength(0);
+    await input.fill("Text discarded when choosing the next task");
+  }
+  const question = "2026FA COMP 110";
+  const submitted = `Explain schedule conflicts for: ${question}`;
+  await input.fill(question);
+  await send.click();
+  await expect(panel.getByRole("alert")).toContainText("input retained");
+  await expect(input).toHaveValue(question);
+  await expect(panel.locator(".assistant-task-guide")).toContainText("Explain a conflict");
+  await send.click();
+  await expect(panel.getByRole("article", { name: "Turn 1", exact: true })).toBeVisible();
+  expect(calls.map(call => call.message)).toEqual([submitted, submitted]);
+  expect(calls.every(call => call.history.length === 0)).toBe(true);
+  await expect(panel.locator(".assistant-task-guide")).toBeHidden();
+
+  await panel.getByRole("button", { name: "New conversation", exact: true }).click();
+  await panel.getByRole("button", { name: "Plan rooms", exact: true }).click();
+  await input.fill("请查 COMP 541 的历史");
+  await panel.getByRole("button", { name: "Use free-form chat", exact: true }).click();
+  await expect(panel.locator(".assistant-task-guide")).toBeHidden();
+  await expect(input).toHaveValue("请查 COMP 541 的历史");
+  await send.click();
+  await expect(panel.getByRole("article", { name: "Turn 1", exact: true })).toBeVisible();
+  expect(calls[2]).toMatchObject({ message: "请查 COMP 541 的历史", history: [] });
+});
+
+test("course quick option opens deterministic search when no model is configured", async ({ page }) => {
+  await interceptAssistant(page, async (route) => route.abort(), false);
+  const panel = await openChat(page);
+  await expect(panel).toContainText("Tools mode");
+  await panel.getByRole("button", { name: "Find a course", exact: true }).click();
+  await expect(panel.getByLabel("Assistant task", { exact: true })).toHaveValue("search");
+  await expect(panel.getByRole("button", { name: "Search courses", exact: true })).toBeVisible();
+  await expect(panel.getByLabel("Course requests CSV", { exact: true })).toBeHidden();
 });
 
 test("Chinese clarification and course lookup send conversation history without CSV", async ({ page, request }) => {
@@ -140,7 +271,7 @@ test("new conversation cancels a pending turn and ignores its late response", as
     await expect(panel.getByRole("status")).toContainText("Reading course records and checking scheduling tools");
     await panel.getByRole("button", { name: "New conversation", exact: true }).click();
     await expect(panel.getByLabel("Your request", { exact: true })).toHaveValue("");
-    await expect(panel.getByRole("log", { name: "Agent conversation" })).not.toContainText("旧对话");
+    await expect(panel.getByRole("log", { name: "Agent conversation", includeHidden: true })).toBeEmpty();
     await panel.getByLabel("Your request", { exact: true }).fill("新对话：查 2026FA COMP 211");
     await panel.getByRole("button", { name: "Send", exact: true }).click();
     await expect(panel.getByRole("heading", { name: /Matching courses/ })).toBeVisible();
@@ -165,9 +296,10 @@ test("controlled no-CSV planning chat and evidence fit a 390px mobile viewport",
   const panel = await openChat(page);
   await panel.getByLabel("Your request", { exact: true }).fill("请按已登记的教师偏好和历史记录分教室，不要让我填 CSV");
   await panel.getByRole("button", { name: "Send", exact: true }).click();
-  await expect(panel.getByRole("button", { name: "Download JSON", exact: true })).toBeVisible();
   await expect(panel).toContainText("受控测试课程");
   await expect(panel.getByText(answer.explanation, { exact: true })).toBeHidden();
+  await panel.getByText("Details", { exact: true }).click();
+  await expect(panel.getByRole("button", { name: "Download JSON", exact: true })).toBeVisible();
   await panel.getByText("Full explanation", { exact: true }).click();
   await expect(panel.getByText(answer.explanation, { exact: true })).toBeVisible();
   await expect(panel).toContainText(FIXTURE_NOTE);
@@ -190,7 +322,7 @@ test("compact no-CSV results lead with room facts and preserve the complete expl
   await interceptAssistant(page, async (route, body) => { calls.push(body); await route.fulfill({ json: answer }); });
   await page.setViewportSize({ width: 390, height: 844 });
   const panel = await openChat(page);
-  await expect(panel.getByRole("button", { name: "Find courses", exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Find a room", exact: true })).toBeVisible();
   await expect(panel).toContainText("AI configured");
   await page.screenshot({ path: "test-results/compact-controlled-mobile-initial.png", fullPage: true });
   await panel.getByLabel("Your request", { exact: true }).fill("Please assign the stored seminar without CSV.");
@@ -207,6 +339,7 @@ test("compact no-CSV results lead with room facts and preserve the complete expl
   expect(inputArea).not.toBeNull();
   expect(inputArea!.y).toBeGreaterThanOrEqual(readingArea!.y + readingArea!.height);
   await page.screenshot({ path: "test-results/compact-controlled-mobile-result.png", fullPage: true });
+  await panel.getByText("Details", { exact: true }).click();
   await panel.getByText("Full explanation", { exact: true }).click();
   await expect(panel.getByText(answer.explanation, { exact: true })).toBeVisible();
   const download = page.waitForEvent("download");
@@ -243,11 +376,15 @@ test("mobile follow-up and bottom navigation preserve the conversation", async (
   expect(calls).toHaveLength(2);
   expect(calls[1].history[0]).toEqual({ role: "user", content: question });
 
-  for (const name of ["Calendar", "Semester", "Courses", "Assistant"]) {
+  for (const name of ["Assistant", "Calendar", "Plan"]) {
     await expect(page.getByRole("link", { name, exact: true })).toBeInViewport();
   }
+  const more = page.getByRole("navigation", { name: "Workspace navigation", exact: true }).getByText("More", { exact: true });
+  await expect(more).toBeInViewport();
+  await more.click();
+  await expect(page.getByRole("link", { name: "Courses", exact: true })).toBeInViewport();
   await page.getByRole("link", { name: "Calendar", exact: true }).click();
-  await expect(page.getByLabel("Find a room")).toBeVisible();
+  await expect(page.getByRole("searchbox", { name: "Find a room", exact: true })).toBeVisible();
   await page.getByRole("link", { name: "Assistant", exact: true }).click();
   await expect(panel.getByRole("article", { name: "Turn 1", exact: true })).toContainText(question);
   await expect(panel.getByRole("article", { name: "Turn 2", exact: true })).toContainText("继续查询这门课的来源");
@@ -261,20 +398,28 @@ for (const colorScheme of ["light", "dark"] as const) {
     await interceptAssistant(page, async (route) => { throw new Error(`Appearance verification must not send a model request: ${route.request().method()}`); });
     const panel = await openChat(page);
     await expect(panel).toContainText("AI configured");
-    const initialMetrics = await panel.evaluate((element) => {
-      const input = element.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your request"]')!;
-      const prompt = element.querySelector<HTMLButtonElement>(".assistant-prompt")!;
-      const title = element.querySelector<HTMLElement>(".assistant-empty h3")!;
-      return { words: (element as HTMLElement).innerText.trim().split(/\s+/).length, inputTop: input.getBoundingClientRect().top, promptTop: prompt.getBoundingClientRect().top, titleSize: parseFloat(getComputedStyle(title).fontSize) };
+    const title = page.getByRole("heading", { name: "Scheduling assistant", level: 1 });
+    const description = page.getByText("Find courses, check conflicts, or plan rooms.", { exact: true });
+    await expect(title).toBeVisible();
+    await expect(title).toHaveText("How can I help?");
+    await expect(description).toBeVisible();
+    const initialMetrics = await page.evaluate(() => {
+      const panel = document.querySelector<HTMLElement>('[aria-label="Agent workspace"]')!;
+      const input = panel.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your request"]')!;
+      const prompt = panel.querySelector<HTMLButtonElement>(".assistant-prompt")!;
+      const title = document.querySelector<HTMLElement>('h1[aria-label="Scheduling assistant"]')!;
+      return { words: panel.innerText.trim().split(/\s+/).length, inputTop: input.getBoundingClientRect().top, promptTop: prompt.getBoundingClientRect().top, titleSize: parseFloat(getComputedStyle(title).fontSize) };
     });
     expect(initialMetrics.words).toBeLessThanOrEqual(70);
     expect(initialMetrics.inputTop).toBeLessThan(initialMetrics.promptTop);
     expect(initialMetrics.titleSize).toBeGreaterThanOrEqual(30);
-    await panel.getByRole("button", { name: "Find courses", exact: true }).click();
+    await panel.getByRole("button", { name: "Find a room", exact: true }).click();
     await expect(panel.getByLabel("Your request", { exact: true })).toBeFocused();
     const send = panel.getByRole("button", { name: "Send", exact: true });
+    await expect(send).toBeDisabled();
+    await panel.getByLabel("Your request", { exact: true }).fill("SN011, 2026-12-04, 12:00–13:00");
     await expect(send).toBeEnabled();
-    const ratios = await panel.evaluate((element) => {
+    const ratios = await page.evaluate(() => {
       const rgb = (value: string) => (value.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
       const luminance = (color: number[]) => color.reduce((sum, channel, index) => {
         const value = channel / 255;
@@ -284,15 +429,24 @@ for (const colorScheme of ["light", "dark"] as const) {
         const values = [luminance(rgb(foreground)), luminance(rgb(background))].sort((a, b) => b - a);
         return (values[0] + 0.05) / (values[1] + 0.05);
       };
-      const surface = getComputedStyle(element.querySelector(".assistant-panel")!);
-      const description = getComputedStyle(element.querySelector(".assistant-empty > p")!);
-      const title = getComputedStyle(element.querySelector(".assistant-empty h3")!);
-      const action = getComputedStyle(element.querySelector(".assistant-send")!);
-      const icons = Array.from(element.querySelectorAll(".prompt-icon")).map((icon) => {
+      const backdrop = (element: Element) => {
+        for (let ancestor: Element | null = element; ancestor; ancestor = ancestor.parentElement) {
+          const color = getComputedStyle(ancestor).backgroundColor;
+          if (color !== "transparent" && color !== "rgba(0, 0, 0, 0)") return color;
+        }
+        return "rgb(255, 255, 255)";
+      };
+      const panel = document.querySelector('[aria-label="Agent workspace"]')!;
+      const heading = document.querySelector('h1[aria-label="Scheduling assistant"]')!;
+      const intro = Array.from(document.querySelectorAll("p")).find((element) => element.textContent === "Find courses, check conflicts, or plan rooms.")!;
+      const description = getComputedStyle(intro);
+      const title = getComputedStyle(heading);
+      const action = getComputedStyle(panel.querySelector(".assistant-send")!);
+      const icons = Array.from(panel.querySelectorAll(".prompt-icon")).map((icon) => {
         const style = getComputedStyle(icon);
         return contrast(style.color, style.backgroundColor);
       });
-      return { description: contrast(description.color, surface.backgroundColor), title: contrast(title.color, surface.backgroundColor), action: contrast(action.color, action.backgroundColor), icons };
+      return { description: contrast(description.color, backdrop(intro)), title: contrast(title.color, backdrop(heading)), action: contrast(action.color, action.backgroundColor), icons };
     });
     expect(ratios.description).toBeGreaterThanOrEqual(4.5);
     expect(ratios.title).toBeGreaterThanOrEqual(7);
