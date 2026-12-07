@@ -17,6 +17,9 @@ export interface TwentyFiveLiveReservation {
   subject: string;
   catalog_number: string;
   section: string;
+  class_number?: string;
+  /** Cross-listed sections occupying this same teaching activity. */
+  combined_sections?: { class_number: string; subject: string; catalog_number: string; section: string }[];
   title: string;
   instructor?: string;
   expected_head_count: number;
@@ -24,6 +27,7 @@ export interface TwentyFiveLiveReservation {
   meeting_pattern: { days: string; start_time: string; end_time: string };
   start_date: string;
   end_date: string;
+  meeting_dates?: string[];
 }
 
 /** One date of a non-course booking (a meeting, workshop, exam…). */
@@ -43,7 +47,7 @@ export interface TwentyFiveLiveClient {
   mode: "mock" | "live" | "file";
   listSpaces(): Promise<TwentyFiveLiveSpace[]>;
   listReservations(termCode?: string): Promise<TwentyFiveLiveReservation[]>;
-  /** Non-course bookings, when the source has them (the export file does; the mock doesn't). */
+  /** Non-course bookings, when the source has them. */
   listEvents?(): Promise<TwentyFiveLiveEvent[]>;
   /** Notes for the import report, such as rows that were left out. */
   notes?(): Promise<string[]>;

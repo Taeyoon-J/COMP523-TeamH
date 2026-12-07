@@ -6,6 +6,7 @@ import type { Prisma, Room } from "@prisma/client";
 import { getCalendarClient, type CalendarClient } from "@/integrations/google-calendar";
 import {
   BOOKING_KEY_PREFIX,
+  TWENTYFIVE_LIVE_HOLD_KEY_PREFIX,
   eventDifferences,
   eventToSlot,
   htmlToText,
@@ -17,9 +18,10 @@ import {
   type CalendarEvent,
   type EventMeeting,
 } from "@/lib/calendar-events";
-import { parseCourseTitle } from "@/lib/course-match";
+import { isExplicitCourseTitle, parseCourseTitle } from "@/lib/course-match";
+import { isHistorySpecialCourse } from "@/lib/course-history-identity";
 import { prisma } from "@/lib/prisma";
-import type { Weekday } from "@/lib/scheduling";
+import { meetingDatesFor, type MeetingDatePattern, type Weekday } from "@/lib/scheduling";
 import { configuredRooms, parseRoomCalendarName } from "@/lib/rooms";
 import { ServiceError } from "./errors";
 import { courseLabel } from "./labels";
@@ -67,9 +69,16 @@ export async function syncRoomsFromCalendars(client: CalendarClient = getCalenda
     if (configured && configured.capacity !== parsed.capacity) {
       result.capacityMismatches.push({ name: parsed.name, config: configured.capacity, calendar: parsed.capacity });
     }
-    const data = { capacity, category: configured?.category ?? null, googleCalendarId: cal.id };
-    await prisma.room.upsert({ where: { name: parsed.name }, create: { name: parsed.name, ...data }, update: data });
-    result.rooms.push({ name: parsed.name, capacity, calendarCapacity: parsed.capacity, calendar: cal.summary });
+    const room = await prisma.$transaction(async (db) => {
+      const existing = await db.room.findUnique({ where: { name: parsed.name }, select: { metadataOverrides: true } });
+      const data = { category: configured?.category ?? null, googleCalendarId: cal.id };
+      return db.room.upsert({
+        where: { name: parsed.name },
+        create: { name: parsed.name, capacity, ...data },
+        update: { ...data, ...(existing?.metadataOverrides.includes("capacity") ? {} : { capacity }) },
+      });
+    }, { isolationLevel: "Serializable" });
+    result.rooms.push({ name: parsed.name, capacity: room.capacity, calendarCapacity: parsed.capacity, calendar: cal.summary });
     seen.add(parsed.name);
   }
 
@@ -210,8 +219,13 @@ async function listManagedEvents(client: CalendarClient, rooms: Room[]): Promise
 }
 
 function findEventFor(m: MeetingWithCourse, events: LocatedEvent[]): LocatedEvent | undefined {
-  const key = scheduleKey(m);
-  return (m.googleEventId ? events.find((e) => e.event.id === m.googleEventId) : undefined) ?? events.find((e) => managedKey(e.event) === key);
+  const matches = events.filter((event) => managedKey(event.event) === scheduleKey(m));
+  if (matches.length > 1) throw new ServiceError("Several managed calendar events identify this meeting. Review the source mappings before writing.", 409);
+  if (!matches.length && m.googleEventId && events.some(event => event.event.id === m.googleEventId)) {
+    throw new ServiceError("The stored calendar link belongs to another meeting. Review the source mapping before writing.", 409);
+  }
+  // An event ID is not globally unique and never overrides another meeting's managed key.
+  return matches[0];
 }
 
 export interface PushResult {
@@ -233,32 +247,65 @@ export interface PreviousSlot {
   roomId: string | null;
   days: Weekday[];
   startMinute: number;
+  endMinute: number;
+  startDate: Date;
+  endDate: Date;
+  meetingDates?: string[];
+  excludedDates?: string[];
+}
+
+function sameDates(a: MeetingDatePattern, b: MeetingDatePattern): boolean {
+  const dates = meetingDatesFor(a), other = meetingDatesFor(b);
+  return dates.length > 0 && dates.length === other.length && dates.every((date, index) => date === other[index]);
+}
+
+/** Source exceptions or unsupported recurrence must not be erased by taking over an event. */
+function supportedAdoptionRecurrence(event: CalendarEvent): boolean {
+  const lines = event.recurrence ?? [];
+  if (lines.length === 0) return true;
+  if (lines.length !== 1 || !lines[0].startsWith("RRULE:")) return false;
+  const parts = lines[0].slice(6).split(";").map(part => part.split("="));
+  const keys = parts.map(([key]) => key);
+  return new Set(keys).size === keys.length && parts.every(([key, value]) => Boolean(value) && ["FREQ", "BYDAY", "UNTIL", "INTERVAL"].includes(key));
 }
 
 /**
- * The department's own event for this course (e.g. "COMP 301.001 - SN011 (Instructor D)"), if a room
- * calendar has one: on the meeting's new or old room calendar, during the term, on a day it meets. The
- * one at the old start time wins. Updating it beats adding a second event next to it.
+ * Adopt only one explicitly identified course event at an exact known current or previous slot.
+ * An uncertain related event blocks writes, rather than causing a guessed move or a second booking.
  */
 async function findDepartmentCopy(client: CalendarClient, m: MeetingWithCourse, rooms: Room[], previous?: PreviousSlot): Promise<LocatedEvent | undefined> {
-  const calendarOf = (roomId: string | null | undefined) => rooms.find((r) => r.id === roomId)?.googleCalendarId ?? null;
-  const calendars = [...new Set([calendarOf(previous?.roomId), calendarOf(m.roomId)].filter((c): c is string => Boolean(c)))];
-  const days = new Set([...m.days, ...(previous?.days ?? [])]);
-  const timeMin = m.startDate.toISOString();
-  const timeMax = new Date(m.endDate.getTime() + 86_400_000).toISOString();
-  const found: (LocatedEvent & { start: number })[] = [];
+  const roomOf = (roomId: string | null | undefined) => rooms.find(room => room.id === roomId);
+  const patterns = [m, ...(previous ? [previous] : [])].map(slot => ({ ...slot, room: roomOf(slot.roomId) }));
+  const calendars = [...new Set(patterns.map(slot => slot.room?.googleCalendarId).filter((id): id is string => Boolean(id)))];
+  const from = new Date(Math.min(...patterns.map(slot => slot.startDate.getTime())));
+  const through = new Date(Math.max(...patterns.map(slot => slot.endDate.getTime())));
+  const found: LocatedEvent[] = [];
+  let uncertain = false;
+  const timeZone = process.env.CALENDAR_TIMEZONE || "America/New_York";
   for (const calendarId of calendars) {
-    for (const event of await client.listEvents(calendarId, { timeMin, timeMax, expandRecurring: false })) {
+    const events = await client.listEvents(calendarId, { timeMin: from.toISOString(), timeMax: new Date(through.getTime() + 86_400_000).toISOString(), expandRecurring: false });
+    for (const event of events) {
       if (managedKey(event) || event.status === "cancelled") continue;
       const parsed = parseCourseTitle(event.summary ?? "");
+      if (!parsed || parsed.code !== m.course.code || (parsed.section !== null && parsed.section !== m.course.section)) continue;
       const slot = eventToSlot(event);
-      if (!parsed || !slot || parsed.code !== m.course.code || (parsed.section !== null && parsed.section !== m.course.section)) continue;
-      if (!slot.days.some((d) => days.has(d)) || slot.endDate < m.startDate || slot.startDate > m.endDate) continue;
-      found.push({ calendarId, event, start: slot.startMinute });
+      if (slot && (slot.endDate < from || slot.startDate > through)) continue;
+      const room = rooms.find(item => item.googleCalendarId === calendarId);
+      const timezoneMatches = [event.start, event.end].every(value => value?.timeZone === timeZone);
+      const matches = Boolean(slot && event.id && timezoneMatches && supportedAdoptionRecurrence(event) &&
+        isExplicitCourseTitle(event.summary ?? "", m.course, isHistorySpecialCourse(m.course.code)) &&
+        (!parsed.room || parsed.room === room?.name) && patterns.some(pattern =>
+          pattern.room?.googleCalendarId === calendarId && slot.startMinute === pattern.startMinute && slot.endMinute === pattern.endMinute &&
+          // Avoid expanding an unbounded source recurrence when it cannot match this term.
+          slot.endDate <= pattern.endDate && sameDates(slot, pattern)));
+      if (matches) found.push({ calendarId, event });
+      else uncertain = true;
     }
   }
-  const want = previous?.startMinute ?? m.startMinute;
-  return found.sort((a, b) => Math.abs(a.start - want) - Math.abs(b.start - want))[0];
+  if (uncertain || found.length > 1) {
+    throw new ServiceError("A related department calendar event has uncertain identity, dates or timing. Review it before synchronizing; no event was changed.", 409);
+  }
+  return found[0];
 }
 
 /** Keeps the department's title, with the room in it changed: "COMP 301.001 - SN011 (…)" -> "… - SN014 (…)". */
@@ -279,7 +326,7 @@ export async function pushMeetingsToCalendar(
   options: { previous?: Map<string, PreviousSlot>; dryRun?: boolean } = {},
 ): Promise<PushResult> {
   const client = getCalendarClient();
-  if (!client.canWrite) {
+  if (!client.canWrite && !options.dryRun) {
     throw new ServiceError("Writing to Google Calendar is turned off (GOOGLE_CALENDAR_WRITE is not true).");
   }
   const dry = Boolean(options.dryRun);
@@ -292,13 +339,24 @@ export async function pushMeetingsToCalendar(
 
   for (const m of meetings) {
     const label = courseLabel(m.course);
+    if (m.planStatus === "DRAFT") { result.skipped.push(`${label}: Drafts are not written to room calendars.`); continue; }
     const target = m.room?.googleCalendarId ?? null;
-    let existing = findEventFor(m, managed);
-    let adopted = existing ? isAdopted(existing.event) : false;
+    let existing: LocatedEvent | undefined;
+    let adopted = false;
     try {
+      if (!sameDates(m, { ...m, meetingDates: [], excludedDates: [] })) {
+        throw new ServiceError("Calendar export cannot represent this meeting's exact dates or exclusions yet. No calendar event was changed.", 409);
+      }
+      existing = findEventFor(m, managed);
+      adopted = existing ? isAdopted(existing.event) : false;
       if (!existing) {
         existing = await findDepartmentCopy(client, m, rooms, options.previous?.get(m.id));
         adopted = Boolean(existing);
+      }
+      if (adopted && existing && (!supportedAdoptionRecurrence(existing.event) ||
+          ![existing.event.start, existing.event.end].every(value => value?.timeZone === (process.env.CALENDAR_TIMEZONE || "America/New_York")) ||
+          !isExplicitCourseTitle(existing.event.summary ?? "", m.course, isHistorySpecialCourse(m.course.code)))) {
+        throw new ServiceError("The adopted department event has changed identity, timezone or recurrence exceptions. Review it before synchronizing.", 409);
       }
       const desired = meetingToEvent(toEventMeeting(m));
       if (adopted && existing) {
@@ -350,10 +408,11 @@ export async function pushMeetingsToCalendar(
   return result;
 }
 
-/** The event happens when the meeting does: same weekdays, start and end (dates aren't compared). */
-function sameSlot(event: CalendarEvent, m: { days: Weekday[]; startMinute: number; endMinute: number }): boolean {
+/** Compare dates as well as wall-clock time; an adopted source must not silently lose exceptions. */
+function sameSlot(event: CalendarEvent, m: MeetingWithCourse): boolean {
   const slot = eventToSlot(event);
-  return Boolean(slot) && slot!.startMinute === m.startMinute && slot!.endMinute === m.endMinute && [...slot!.days].sort().join() === [...m.days].sort().join();
+  return Boolean(slot && supportedAdoptionRecurrence(event) && slot.startMinute === m.startMinute && slot.endMinute === m.endMinute &&
+    slot.endDate <= m.endDate && sameDates(slot, m));
 }
 
 export function pushAllToCalendar(): Promise<PushResult> {
@@ -403,7 +462,10 @@ export async function diffCalendar(): Promise<CalendarDiff> {
       return { label, status: differences.length ? ("outdated" as const) : ("in sync" as const), differences };
     }),
     orphaned: managed
-      .filter((e) => !keys.has(managedKey(e.event)!) && !managedKey(e.event)!.startsWith(BOOKING_KEY_PREFIX))
+      .filter((e) => {
+        const key = managedKey(e.event)!;
+        return !keys.has(key) && !key.startsWith(BOOKING_KEY_PREFIX) && !key.startsWith(TWENTYFIVE_LIVE_HOLD_KEY_PREFIX);
+      })
       .map((e) => e.event.summary ?? e.event.id ?? "?"),
   };
 }
@@ -438,7 +500,7 @@ export async function removeMeetingEvents(
   options: { dryRun?: boolean } = {},
 ): Promise<{ removed: number; kept: number }> {
   const client = getCalendarClient();
-  if (!client.canWrite || !meetings.length) return { removed: 0, kept: 0 };
+  if ((!client.canWrite && !options.dryRun) || !meetings.length) return { removed: 0, kept: 0 };
   const rooms = await prisma.room.findMany();
   const managed = await listManagedEvents(client, rooms);
   let removed = 0;

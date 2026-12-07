@@ -1,97 +1,20 @@
-# Client Video Script: Access, Setup, and Use
+# Client video script
 
-A screen recording for Prof. Singh and the department showing how to get, set up, and use the app. It
-follows [HANDOFF.md](../../HANDOFF.md), so viewers can pause and follow along. Target length: 8–10
-minutes. No slides.
+Audience: Prof. Singh and departmental scheduling staff. Run time: about 8 minutes. Record a
+fictional local workspace from a fresh copy of the delivered integrated revision, which includes
+the team’s v1.0.1 hand-off baseline and the Assistant extension. Follow the steps in
+[the hand-off guide](../../HANDOFF.md). Use different browser profiles or sessions for Faculty and
+Administrator so each role's workflow is clear. Keep credentials and real reservations off-screen.
 
-## Before recording
+| Chapter | Show | Narration |
+| --- | --- | --- |
+| Access and setup (1:15) | Open the delivery link and `HANDOFF.md`. Show the source ZIP or clone command, then `npm run setup`, `npm run demo`, and `http://localhost:3000/demo`. Pause on the role picker. | “Start with the Team H hand-off guide. With Node 22 or newer and Docker Desktop running, setup installs the app and prepares a local database using fictional data. The first time takes a few minutes. Existing demo work stays in place on later setup runs. Choose Faculty to check rooms or Administrator to edit the plan.” |
+| Calendar and a room reservation (1:00) | Search a room or enter a capacity and time. Show the room timeline and week view. Open a booking, check an overlap and a capacity flag, then reserve and cancel one fictional local time. | “Calendar combines the loaded courses and room bookings. I can see what is planned for a room and when the source was last checked. A faculty member can manage the local bookings they create.” |
+| Move a planning sheet into the app (1:30) | Start the local app with `COMP523_DEMO_SHEETS=true npm run demo`. In Administrator, open **Plan → Open term planner → Import from sheet…**. Choose **Connected Google Sheet** and enter `2027SP`, using January 11 and April 30, 2027 if the form needs class dates for a new term. Click **Check rows**, then apply the reviewed rows from the mock **Plan Input** tab. Edit the cap or proposed room in the app and show the updated mock Plan export. | “This is where our schedulers plan the term. The department can bring in rows from its existing sheet, review the changes, and continue in the app. When publishing is enabled, saved app edits update the generated Plan tab. Bring subsequent edits in through the separate Plan Input tab and review them before applying.” |
+| Review and fix term problems (1:20) | Switch between **Table**, **Week calendar**, and **Rooms by time**. Open or drag a section to propose a move. Drag across open time to propose a new section. Show **Cap**, an external campus room like Carroll 0111 or Bingham 1014, and a blank room for **Registrar assigns**. Show an overlap and a separate Calendar/25Live mismatch for the same course. | “The views share one term plan. Moving a section opens its review form. I can see the room's capacity, where this section differs from the imported 25Live version, and whether a change conflicts with another meeting. A blank room leaves assignment to the Registrar.” |
+| Publish and request changes (1:15) | Show a confirmed section and its room calendar. Open **Update Google Calendar…** and preview the affected term. Apply using the fake calendar and show the result. Select a changed section and show **Request 25Live change** and its prepared text. | “A confirmed section can be sent to its room calendar. I can review the whole-term operation first. Before the department's cutoff, the scheduler makes the official change in ConnectCarolina. After the cutoff, use the request text with the Registrar's form and mark the submitted request so the next 25Live export can be compared.” |
+| Faculty Assistant and hand-off (1:00) | Ask about COMP 301-001 or a room and time. Show the coverage, same-time alternatives, and the short report. Send a fictional report. In Administrator, open **Requests** and inspect the report from the Calendar conflict dialog. | “The Assistant answers scheduling questions and helps faculty prepare a report. It checks the room and time and can recommend a same-time alternative. A short report reaches the scheduling queue for a staff decision.” |
+| Real-data configuration and hosting (0:45) | Show only the relevant sections of `HANDOFF.md`: approved roles, one calendar per room, ITS CSV, published Plan tab, container, backups and reset. | “Use the department's approved accounts, calendars and files to set up a real workspace. Start read-only and check known data. The Docker example is a starting point for an approved host. The manual covers backups, troubleshooting and resetting this fictional demo.” |
 
-- Record on a computer **without** the project already set up, or rename your copy, so setup runs from
-  scratch on camera. Docker Desktop and Node 20+ should already be installed. Mention them, but don't
-  install them on camera.
-- Use dummy data only. Don't open your real `web/.env`, `web/.secrets/`, or the department's real calendars
-  on camera.
-- Make the terminal font large (18pt+) and zoom the browser to 110–125%.
-- Close notifications and other windows.
-- Zoom (share screen and record) or QuickTime (File → New Screen Recording) both work.
-
----
-
-## Part 1: Access (1 min)
-
-Show the GitHub repository page.
-
-> This is the hand-off video for the CS classroom scheduling app. Everything is in this GitHub
-> repository, which is public. The file to start with is HANDOFF.md. It covers everything in this video,
-> step by step. The version we're handing off is tagged v1.0.1.
-
-Scroll HANDOFF.md briefly, then show the green **Code** button.
-
-> You can clone it with Git, or download a ZIP from here.
-
-## Part 2: Setup (2–3 min)
-
-Terminal:
-
-```bash
-git clone https://github.com/Taeyoon-J/COMP523-TeamH.git
-cd COMP523-TeamH
-npm run setup
-```
-
-> You need Node.js 20 or newer and Docker Desktop running. Then it's one command: npm run setup. It checks
-> both, installs the packages, starts the database in Docker, creates the settings file, and loads
-> made-up data so you can try everything safely.
-
-While it runs (skip ahead in editing if it's long):
-
-> It's safe to run again later. It never overwrites your settings or wipes a database that already has data.
-
-When it prints "Done":
-
-```bash
-npm run demo
-```
-
-> npm run demo starts the app with the made-up data and a fake Google Calendar. Open localhost:3000.
-
-## Part 3: Using the app (4 min)
-
-Follow these demo steps. They are the same ones as the final presentation, so you can reuse the narration
-from `docs/final-presentation/final-presentation-script.md`.
-
-1. **Schedule page**: the Problems list (conflicts, a too-small room, a calendar copy that doesn't
-   match 25Live). Click **Resolve…** on one to show the options, then cancel.
-2. **Find a room**: type `Wednesday 1:15 min class with capacity at least 50`.
-3. **Reserve a room**: book a room for one date, then click the booking and cancel it.
-4. **Term planner**: the table, **Add section** with a live conflict check, then **Rooms by time** and
-   drag COMP 301 from SN011 to SN014 and save.
-5. **Import from sheet…**: paste a few rows (use `docs/handoff/sample-plan-rows.tsv`), click **Check
-   rows**, and show the preview. Cancel.
-6. **Update Google Calendar…**: show the preview, then apply it (fake calendar).
-7. **Request 25Live change**: select COMP 301 and show the request text and the ConnectCarolina / form
-   instructions.
-
-> If you change the made-up data and want it back, stop the app and run npm run demo:reset.
-
-## Part 4: Connecting the real data (1–2 min)
-
-Open `HANDOFF.md` section 3 (not your real `.env`).
-
-> To use the department's real data, you fill in one settings file, web/.env. Section 3 walks through it:
-> who can make changes, Google sign-in, the room calendars, the 25Live export file from ITS, and the
-> optional spreadsheet. Writing to the real Google Calendars stays off until you turn it on, so you can
-> try everything on real data first.
-
-## Part 5: Running it on a server (1 min)
-
-Show `HANDOFF.md` section 6.
-
-> For staff to use it in a browser without running anything, it can run on a server. We recommend
-> Carolina CloudApps from ITS. The repository includes a container, so on any server with Docker, it's
-> one command: docker compose --profile app up --build. On a server, people sign in with their UNC Google
-> account, and only listed admins can make changes.
-
-## Closing (15 s)
-
-> Backups and troubleshooting are at the end of HANDOFF.md. Thanks!
+Before exporting, verify that the recording shows a completed action for each supplied chapter. Show
+the command result, report receipt or updated source view when the lesson depends on it.

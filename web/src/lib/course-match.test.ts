@@ -30,8 +30,9 @@ describe("parseCourseTitle", () => {
 });
 
 describe("isCourseMirror", () => {
-  const course = { code: "COMP 562", section: "001", roomName: "FB009", days: ["TUE", "THU"] as const, startMinute: 840, endMinute: 915 };
-  const booking = { title: "COMP 562 - FB009 (Instructor C)", roomName: "FB009", days: ["TUE"] as const, startMinute: 840, endMinute: 915 };
+  const dates = { startDate: new Date("2026-08-18"), endDate: new Date("2026-12-08") };
+  const course = { code: "COMP 562", section: "001", roomName: "FB009", days: ["TUE", "THU"] as const, startMinute: 840, endMinute: 915, ...dates };
+  const booking = { title: "COMP 562.001 - FB009 (Instructor C)", roomName: "FB009", days: ["TUE", "THU"] as const, startMinute: 840, endMinute: 915, ...dates };
 
   it("matches the calendar copy of a course", () => {
     expect(isCourseMirror({ ...booking, days: [...booking.days] }, [{ ...course, days: [...course.days] }])).toBe(true);
@@ -44,31 +45,68 @@ describe("isCourseMirror", () => {
     expect(isCourseMirror({ ...booking, days: ["TUE"], title: "COMP 562.002 - FB009" }, [c])).toBe(false);
     expect(isCourseMirror({ ...booking, days: ["TUE"], title: "Faculty Meeting" }, [c])).toBe(false);
   });
+
+  it("keeps bookings with an unspecified section or partial date pattern occupied", () => {
+    const c = { ...course, days: [...course.days] };
+    expect(isCourseMirror({ ...booking, days: [...booking.days], title: "COMP 562 - FB009" }, [c])).toBe(false);
+    expect(isCourseMirror({ ...booking, days: ["TUE"] }, [c])).toBe(false);
+    expect(isCourseMirror({ ...booking, days: [...booking.days], endDate: new Date("2026-09-01") }, [c])).toBe(false);
+    expect(isCourseMirror({ ...booking, days: [...booking.days], term: "2027SP" }, [{ ...c, term: "2026FA" }])).toBe(false);
+    expect(isCourseMirror({ ...booking, days: [...booking.days], classNumber: "12345" }, [{ ...c, classNumber: "54321" }])).toBe(false);
+  });
+
+  it("uses the Class Number and term encoded in a title without merging a different topic", () => {
+    const c = { ...course, code: "COMP 790", classNumber: "01234", term: "2026FA", days: [...course.days] };
+    const b = { ...booking, title: "COMP 790 001 01234 2269", days: [...booking.days] };
+    expect(isCourseMirror(b, [c])).toBe(true);
+    expect(isCourseMirror({ ...b, title: "COMP 790 001 54321 2269" }, [c])).toBe(false);
+    expect(isCourseMirror({ ...b, title: "COMP 790 001 01234 2272" }, [c])).toBe(false);
+    expect(isCourseMirror(b, [{ ...c, classNumber: null }])).toBe(false);
+  });
+
+  it("checks all exported occurrences when reconciling mirrors", () => {
+    const c = { ...course, days: [...course.days], meetingDates: ["2026-08-18", "2026-08-27"] };
+    expect(isCourseMirror({ ...booking, days: [...booking.days], meetingDates: ["2026-08-18", "2026-08-27"] }, [c])).toBe(true);
+    expect(isCourseMirror({ ...booking, days: [...booking.days], meetingDates: ["2026-08-18", "2026-08-20", "2026-08-27"] }, [c])).toBe(false);
+  });
 });
 
 describe("findCalendarMismatches", () => {
-  const course = { code: "COMP 301", section: "001", roomName: "SN011", days: ["WED" as const], startMinute: 900, endMinute: 960 };
-  const at = (title: string, startMinute: number, endMinute: number, roomName = "SN011") => ({ title, roomName, days: ["WED" as const], startMinute, endMinute });
+  const dates = { startDate: new Date("2026-08-18"), endDate: new Date("2026-12-08") };
+  const course = { code: "COMP 301", section: "001", classNumber: "0243", term: "2026FA", roomName: "SN011", days: ["WED" as const], startMinute: 900, endMinute: 960, ...dates };
+  const at = (title: string, startMinute: number, endMinute: number, roomName = "SN011") => ({ title, roomName, days: ["WED" as const], startMinute, endMinute, ...dates });
 
-  it("finds the calendar's copy of a course at another time or in another room", () => {
-    // Google Calendar says Wed 2–3; 25Live says Wed 3–4.
-    expect(findCalendarMismatches([at("COMP301", 840, 900)], [course]).get(0)).toBe(course);
-    expect(findCalendarMismatches([at("COMP 301 001 0243", 870, 930)], [course]).get(0)).toBe(course);
-    // Same time, another room.
+  it("reports an identified calendar course at another time or room", () => {
+    expect(findCalendarMismatches([at("COMP301.001", 840, 900)], [course]).get(0)).toBe(course);
+    expect(findCalendarMismatches([at("COMP 301 001 0243 2269", 870, 930)], [course]).get(0)).toBe(course);
     expect(findCalendarMismatches([at("COMP 301.001 - SN014", 900, 960, "SN014")], [course]).get(0)).toBe(course);
   });
 
   it("leaves exact copies, other sections, other courses and unrelated events alone", () => {
-    expect(findCalendarMismatches([at("COMP 301", 900, 960)], [course]).size).toBe(0);
+    expect(findCalendarMismatches([at("COMP 301.001", 900, 960)], [course]).size).toBe(0);
     expect(findCalendarMismatches([at("COMP 301.002", 840, 900)], [course]).size).toBe(0);
-    expect(findCalendarMismatches([at("COMP 311", 840, 900)], [course]).size).toBe(0);
+    expect(findCalendarMismatches([at("COMP 311.001", 840, 900)], [course]).size).toBe(0);
     expect(findCalendarMismatches([at("COMP 301 Office Hours", 840, 900)], [course]).size).toBe(0);
-    expect(findCalendarMismatches([{ ...at("COMP 301", 840, 900), days: ["FRI" as const] }], [course]).size).toBe(0);
-    // Another room and another time: not enough to call it the same class.
-    expect(findCalendarMismatches([at("COMP 301", 840, 900, "SN014")], [course]).size).toBe(0);
+    expect(findCalendarMismatches([{ ...at("COMP 301.001", 840, 900), days: ["FRI" as const] }], [course]).size).toBe(0);
+    expect(findCalendarMismatches([at("COMP 301.001", 840, 900, "SN014")], [course]).size).toBe(0);
   });
 
-  it("skips a course whose exact copy is also there (then the other event is something else)", () => {
-    expect(findCalendarMismatches([at("COMP 301", 900, 960), at("COMP 301", 1020, 1080)], [course]).size).toBe(0);
+  it("does not infer identity from a bare course code, conflicting IDs or another term", () => {
+    expect(findCalendarMismatches([at("COMP301", 840, 900)], [course]).size).toBe(0);
+    expect(findCalendarMismatches([at("COMP 301 001 9999 2269", 840, 900)], [course]).size).toBe(0);
+    expect(findCalendarMismatches([at("COMP 301 001 0243 2272", 840, 900)], [course]).size).toBe(0);
+    expect(findCalendarMismatches([{ ...at("COMP 301.001", 840, 900), startDate: new Date("2027-08-18"), endDate: new Date("2027-12-08") }], [course]).size).toBe(0);
+    expect(findCalendarMismatches([{ title: "COMP 301.001", roomName: "SN011", days: ["WED"], startMinute: 840, endMinute: 900 }], [course]).size).toBe(0);
+  });
+
+  it("skips ambiguous patterns and a course whose exact copy is also there", () => {
+    expect(findCalendarMismatches([at("COMP 301.001", 840, 900)], [course, { ...course, startMinute: 930 }]).size).toBe(0);
+    expect(findCalendarMismatches([at("COMP 301.001", 900, 960), at("COMP 301.001", 1020, 1080)], [course]).size).toBe(0);
+  });
+
+  it("honors exact source dates and excluded dates for stale-copy candidates", () => {
+    const booking = { ...at("COMP 301.001", 840, 900), meetingDates: ["2026-08-19"] };
+    expect(findCalendarMismatches([booking], [{ ...course, meetingDates: ["2026-08-26"] }]).size).toBe(0);
+    expect(findCalendarMismatches([booking], [{ ...course, excludedDates: ["2026-08-19"] }]).size).toBe(0);
   });
 });

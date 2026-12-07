@@ -1,5 +1,5 @@
 import { requireAdmin } from "@/auth";
-import { adminAction } from "@/lib/api";
+import { plannerAction as adminAction, plannerRequestError } from "@/app/api/planner/action";
 import { ServiceError } from "@/services/errors";
 import { deleteSection, saveSection } from "@/services/planner";
 import { SectionBody } from "../../schema";
@@ -11,7 +11,9 @@ export async function PATCH(request: Request, ctx: RouteContext<"/api/planner/se
 }
 
 // DELETE /api/planner/sections/:id — remove a section that only exists in the plan
-export async function DELETE(_request: Request, ctx: RouteContext<"/api/planner/sections/[id]">) {
+export async function DELETE(request: Request, ctx: RouteContext<"/api/planner/sections/[id]">) {
+  const failure = plannerRequestError(request, false);
+  if (failure) return failure;
   const { id } = await ctx.params;
   const actor = await requireAdmin();
   if (!actor) return Response.json({ error: "Only authorized administrators can change the plan." }, { status: 403 });

@@ -4,8 +4,39 @@ A web app for the UNC Computer Science department to view course/classroom sched
 catch room conflicts and capacity problems, and keep the department Google Calendar in sync with
 classroom assignments. Requirements: [docs/D1-specifications.md](docs/D1-specifications.md).
 
-**Department staff: start with [HANDOFF.md](HANDOFF.md)**. It covers how to get the app, set it up
-(`npm run setup`), try it with dummy data (`npm run demo`), connect the real data, and run it on a server.
+**Department staff: start with [HANDOFF.md](HANDOFF.md)** for the demo setup, approved data sources,
+and department deployment.
+
+The client demo has Faculty and Administrator accounts. Faculty can look up their classes, review conflicts,
+save room preferences and manage their own local bookings. Scheduling staff review room assignments and
+publish approved changes. See the [faculty and staff demo guide](docs/COURSE_HANDOFF.md) and
+[department calendar handoff](docs/GOOGLE_CALENDAR_HANDOFF.md).
+
+## Agent workbench development copy
+
+This independent branch combines team main's 25Live export importer and Other buildings view with
+a responsive calendar workspace, semester CSV planning, draft recovery, CSV/JSON review exports, and
+a read-only scheduling assistant. See [the workbench guide](docs/agent-workbench.md),
+[Agent configuration and limits](docs/agent-backend.md), and the [course handoff plan](docs/COURSE_HANDOFF.md).
+
+After unpacking a source archive, follow the handoff plan's local demo steps to reproduce the
+workbench with fictional data in a disposable PostgreSQL database.
+
+The current interface uses a dark Liquid Glass calendar workspace with a desktop Agent rail, four task views and the team’s latest term planner at `/planner`. The installed
+design/developer skills, review process and resulting changes are recorded in
+[Interface redesign](docs/INTERFACE_REDESIGN.md).
+
+The assistant can use the deterministic planning tool without a model. OpenRouter is optional and
+requires explicit enablement, key, model and approved usage. All proposals remain drafts: source
+coverage needs review. The configured 25Live iCalendar path can report observed room conflicts,
+with capture time and limited scope; an empty feed interval does not prove availability. Direct
+25Live API access and official calendar writes still need separate approval and acceptance.
+
+For the December 4 client meeting, use the [step-by-step walkthrough and requirements matrix](docs/CLIENT_DEMO_2026-12-04.md).
+The Assistant starts with four choices: **Find a room**, **Find a course**, **Explain a conflict**
+and **Plan rooms**. Faculty can save their own preferred rooms and meeting-time windows; staff
+can export all stored preferences and refresh in-app scheduling alerts. The [meeting audit](docs/2026-12-03-meeting-admin-preferences-audit.md)
+explains what is implemented and which source-priority and seniority rules the department must confirm.
 
 ## Stack
 
@@ -13,20 +44,20 @@ classroom assignments. Requirements: [docs/D1-specifications.md](docs/D1-specifi
 | --- | --- |
 | App | [Next.js](https://nextjs.org) 16 (App Router, TypeScript), Tailwind CSS |
 | Database | PostgreSQL 16 (Docker) via [Prisma](https://www.prisma.io) |
-| Auth | [Auth.js](https://authjs.dev) with Google sign-in; admin allowlist in `ADMIN_EMAILS` |
+| Auth | [Auth.js](https://authjs.dev), verified Google or approved UNC Microsoft sign-in; database email permissions and faculty profile links |
 | Calendar | Google Calendar API (`googleapis`), signed in as you (OAuth) |
 | Schedule UI | [FullCalendar](https://fullcalendar.io) v7 |
 | Tests | Vitest |
 
 ## Getting started
 
-Prerequisites: Node 20+ and Docker Desktop.
+Prerequisites: Node 22+ and Docker Desktop.
 
 ```bash
 cd web
 cp .env.example .env         # then fill in values (see below)
 openssl rand -base64 32      # paste the output into AUTH_SECRET in .env
-npm install
+npm ci
 npm run db:up                # start Postgres in Docker
 npm run db:migrate           # apply migrations
 npm run db:seed              # load the dummy 25Live + Google Calendar data
@@ -45,8 +76,8 @@ Shortcuts: `npm run setup` does all of the above with dummy data, and also creat
 
 - **Find a room**: the search box takes a room name or fragment (`SN014`, `SN`, `FB`, `009`) or a
   class you need to place (`Wednesday 1:15 min class with capacity at least 50`, `TR at 2pm 40+ seats`).
-  Filters and results open over the schedule while you search. "Free" means free on every matching
-  weekday in the loaded date range, or on one date if you pick one.
+  Filters and results open over the schedule while you search. "No loaded conflicts" describes the
+  matching weekdays/dates in the stored schedule; it does not confirm current availability or coverage.
 - **Rooms by time**: one day, one row per room (like 25Live's daily availability grid). Click a room
   for its week, or a booking for its details.
 - **Week calendar**: the same data as a weekly calendar.
@@ -58,7 +89,7 @@ Shortcuts: `npm run setup` does all of the above with dummy data, and also creat
 - Every change is written to the **events spreadsheet** (see below). Bookings that came from Google
   Calendar are only cancelled *in this app*; their Google event belongs to someone else and is never
   deleted. With `GOOGLE_CALENDAR_WRITE=true`, bookings made here are also added to the room's calendar.
-- Editing needs an admin. Until Google sign-in is set up, set `AUTH_DEV_ADMIN="you@unc.edu"` in `.env`
+- Editing needs approved scheduling access. For local development, set `AUTH_DEV_ADMIN="you@unc.edu"` in `.env`
   (development only).
 
 ## CLI
@@ -198,10 +229,17 @@ meeting of a section: course, title, instructor, cap (the section's enrollment c
   planning sheet's own column layout first, then ours (term, title, room seats, 25Live differences,
   problems). Edit the plan in the app, not in that tab: the tab is rewritten after every change.
 
-## Real 25Live data from an export file
+## Annual CSV input
 
-Until there's API access, ITS sends a one-time 25Live export ("Reservations by Date" report, saved as
-CSV). Keep the file out of git (`*Reservations*.csv` is ignored), then in `web/.env`:
+Use **Courses → Yearly CSV import** with an administrator or scheduler account. Select a calendar year, upload the approved ITS **Reservations by Date** CSV, review the preview, then choose **Import reviewed CSV**. Repeat for each year or for a revised snapshot of the same year. Earlier years and local edits are retained; absent rows are not automatically deleted. The import does not call a source API, Google Calendar or Sheets. [Format and delivery guide](docs/ANNUAL_CSV.md).
+
+The same upload recognizes the optional department course-table format and shows which format was detected. Department rows retain filename, hash, source row numbers and import time, and are labeled **Department table snapshot** in Calendar and Agent results. Existing approved ITS files remain directly usable. The outbound Google Sheets writer is not a source-table connector.
+
+For university identity, see [ONYEN registration and setup](docs/ONYEN_SSO_ONBOARDING.md). Application-side SAML support is implemented; runtime sign-in remains disabled until IAM registration, HTTPS hosting, certificates and released attributes are approved and configured. CSV access, ONYEN authentication and school booking authority are separate permissions.
+
+### Existing file-path workflow
+
+The original CLI/file configuration remains available for operators. Keep approved source files out of git (`*Reservations*.csv` is ignored), then in `web/.env`:
 
 ```
 TWENTYFIVE_LIVE_MODE="file"
@@ -209,7 +247,7 @@ TWENTYFIVE_LIVE_FILE="../ResByDateExcel CompSci Reservations Fall26.csv"
 ```
 
 ```bash
-npm run cli -- import --prune   # --prune deletes the old dummy 25Live meetings first time
+npm run cli -- import           # preserve older records and local edits
 ```
 
 - Course sections become weekly meetings. Combined sections that share a room and time all term
@@ -218,8 +256,7 @@ npm run cli -- import --prune   # --prune deletes the old dummy 25Live meetings 
 - Rows with no location (mostly COMP 991 independent study) and rows in rooms outside
   `config/rooms.json` are left out; `import` prints how many.
 - Running `import` again with the same file changes nothing. A booking cancelled in the app stays cancelled.
-- Known gap: a course's weekly pattern runs from its first to last date, so holidays (Labor Day, fall
-  break) still count as class days.
+- CSV imports retain the exact exported occurrences. Missing dates or rows do not establish complete coverage or current availability; cancellations and exceptions must be represented by the source and reviewed when refreshing a snapshot.
 
 ## Connecting Google Calendar
 
@@ -297,13 +334,24 @@ web/
 | Term planning | `/planner`, `services/planner.ts`, `lib/plan.ts` (status, 25Live comparison, change requests) |
 | I-8 | "last synced" line in the header, from `SyncRun` |
 | NFR-4 | `Meeting.source` (LOCAL / TWENTYFIVE_LIVE / GOOGLE_CALENDAR) |
-| NFR-6, I-5 | `auth.ts` + `ADMIN_EMAILS` |
+| NFR-6, I-5 | `auth.ts`, verified identity + fresh `EmailAccessGrant` roles |
 
-**Not started yet:** web UI for availability, editing, and filtering (FR-2, I-6, FR-12); the real 25Live
-client; writing changes back to 25Live.
+**Still external/unimplemented:** the real-time 25Live client and writing changes back to 25Live.
+Room search, editing, filtering and conflict dialogs are implemented in the current UI. Semester
+planning adds read-only batch proposals; it does not move existing courses or create bookings.
 
 ## Workflow
 
 - Branch off `main` (`feature/<short-name>`), open a PR, get one review before merging.
 - CI runs typecheck, lint, and tests on every PR.
 - Schema changes: edit `schema.prisma`, run `npm run db:migrate -- --name <what-changed>`, commit the migration.
+
+### University accounts and historical evidence
+
+The independent workbench also includes 336 public UNC CS schedule observations as a separate pending-review archive. **Courses → Teaching history** preserves source links and supports an explicit new-term room draft; pending published rooms affect allocation only after opt-in. Import, identity rules and verification are documented in [Historical teaching evidence](docs/HISTORICAL_EVIDENCE.md).
+
+Use the [account and teaching-history operator guide](docs/UNC_ACCOUNTS_AND_TEACHING_HISTORY.md) for verified university sign-in, exact-email permissions, UNC departments, and linked faculty preferences. The workspace requires approved access before showing the schedule; a matching email suffix does not grant a role. Production needs an approved identity-provider registration and real sign-in verification.
+
+Schedulers can confirm sourced UNC start dates and prior teaching, look up who taught the same course before a target term, and select **Verified teaching continuity** when preparing a room draft. This policy keeps the maximum assignment count first and then favors verified prior rooms for the same instructor and course/topic. It does not assign teaching loads or infer employment seniority from login dates. COMP 79 / 590 / 790 require the exact special topic for historical matching.
+
+The Courses view provides **Export teaching history CSV / JSON** for all recorded facts, including verification provenance. The page shows only the latest 200 assignments; downloads fail explicitly if they exceed the export limit. [Room evaluations and history](docs/ROOM_EVALUATIONS.md) keeps dated, sourced observations and corrections, with complete CSV / JSON downloads. Unknown performance remains unrecorded; booking history does not manufacture a rating. Real departmental facts and policy acceptance are still required for operational use.

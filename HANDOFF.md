@@ -1,261 +1,155 @@
-# Hand-off Guide: UNC CS Classroom Scheduling
+# ScheduleSync hand-off guide
 
-This guide is for the CS department: how to get the app, set it up, connect the department's real data, use
-it every term, and run it on a server. No programming is needed for day-to-day use. Setup needs a terminal.
+ScheduleSync gives UNC Computer Science faculty and scheduling staff one place to check classroom
+availability, review conflicts, and plan next term. This guide covers setup, day-to-day use, and the
+department's data connections. Team H's original hand-off instructions and the updated demo follow
+the same workflow. This integrated revision includes the team’s v1.0.1 hand-off baseline and the
+Assistant extension. [Team H repository](https://github.com/Taeyoon-J/COMP523-TeamH)
 
-- **What it is**: a web app that shows every CS room and booking in one place. It flags double bookings and
-  rooms that are too small, and replaces the planning spreadsheet with a term planner that checks every edit.
-  It also keeps the room Google Calendars in step and writes change requests for the Registrar.
-- **Code**: https://github.com/Taeyoon-J/COMP523-TeamH (public). Release `v1.0.1` is the version handed off.
-- **Technical details** (stack, CLI, matching rules): [README.md](README.md).
+## 1. Access and setup
 
-Contents:
+Use macOS, Linux, or Windows with WSL. Install Node.js 22 or newer, Git, and Docker Desktop. Open
+Docker Desktop before running setup. People who only use the hosted app need a browser and an
+approved department account.
 
-1. [Get the code](#1-get-the-code)
-2. [Try it with dummy data](#2-try-it-with-dummy-data-about-10-minutes)
-3. [Connect the real data](#3-connect-the-real-data)
-4. [Using the app](#4-using-the-app)
-5. [Each term](#5-each-term)
-6. [Run it on a server](#6-run-it-on-a-server)
-7. [Backups](#7-backups)
-8. [Safety rules built into the app](#8-safety-rules-built-into-the-app)
-9. [Troubleshooting](#9-troubleshooting)
-
----
-
-## 1. Get the code
-
-You need a Mac, Linux, or Windows with WSL, and:
-
-- **Node.js 20 or newer**: https://nodejs.org (the "LTS" installer)
-- **Docker Desktop**: https://www.docker.com/products/docker-desktop. Open it once so it is running.
-- **Git**: already on macOS (it installs the first time you run `git`)
-
-Then, in a terminal:
-
-```bash
-git clone https://github.com/Taeyoon-J/COMP523-TeamH.git
-cd COMP523-TeamH
-```
-
-To get the exact hand-off version, run `git checkout v1.0.1`. Without Git, download the ZIP from the
-repository page (green **Code** button → **Download ZIP**) or from the **Releases**/**Tags** page.
-
-## 2. Try it with dummy data (about 10 minutes)
+Download the supplied source ZIP and unpack it, or clone the team repository and check out the
+revision listed with the delivery. Open a terminal in the folder containing this guide.
 
 ```bash
 npm run setup
-```
-
-This one command checks Node and Docker, installs the packages, and starts the database in Docker. It also
-creates the settings file `web/.env` and loads made-up data. It is safe to run again: it never replaces
-an existing `web/.env` or wipes a database that already has data.
-
-Then start the demo:
-
-```bash
 npm run demo
 ```
 
-Open **http://localhost:3000**. Everything you see is made up (rooms, "Instructor A", and so on), and the
-Google Calendar here is a fake one, so you can click anything. To put the dummy data back the way it
-started, stop the app (Ctrl+C) and run:
+Open **http://localhost:3000/demo**. Select **Continue as demo faculty** or **Continue as demo
+administrator**. The local demo uses fictional courses and test calendars. Setup installs pinned
+packages and migrates the disposable `scheduling_demo` database. It loads fixtures on an empty
+schedule and keeps existing demo edits on later runs. The demo commands use a separate local mock
+calendar file for each database and do not create a production settings file.
 
-```bash
-npm run demo:reset
-```
+If you already run PostgreSQL 16 locally, create an empty database with a name ending in `_demo`.
+In the same terminal, set `COMP523_DEMO_DATABASE_URL` to its loopback URL, then run the commands
+above. Set this variable in each terminal that should use that particular demo.
 
-## 3. Connect the real data
+Stop the demo with Ctrl+C before resetting it. **`npm run demo:reset` deletes the selected demo's edits,
+requests, and mock events** and restores its fixtures. It checks for a setup receipt before resetting.
+Use the same checkout and database setting used for setup.
 
-The real data is set in `web/.env`, a plain text file. It holds passwords, so never commit it or email it.
-Open it in any text editor. Each step below can be done on its own.
+To try the planning-sheet example, start the demo with
+`COMP523_DEMO_SHEETS=true npm run demo`. It uses the bundled 2027SP rows in a local mock
+`Plan Input` tab and generates a local mock `Plan` export. It does not authorize a Google account.
 
-### 3a. Who can make changes
+To rehearse the Assistant demo, start with `COMP523_DEMO_ASSISTANT=true npm run demo`. Follow
+the [recording guide](docs/handoff/assistant-recording-guide.md) for the prompts and roles. The [Assistant quick guide](docs/handoff/D4-AI-Assistant-Quick-Guide-2026-12-06.md) explains the Faculty and Administrator workflows.
 
-```
-ADMIN_EMAILS="staff1@unc.edu,staff2@unc.edu"
-```
+## 2. Connect approved department data
 
-Anyone can view. Only these emails can add, move, or cancel things. On your own computer you can skip
-sign-in by setting `AUTH_DEV_ADMIN="you@unc.edu"`. This only works with `npm run dev`, never on a server.
+Complete this section with the department's application administrator. Start read-only and compare
+known section and booking examples before enabling any write. Keep credentials in the approved
+deployment secret store or local operating-system credential store. Inject those credentials into the
+process for the staging run. Use `web/.env.example` as a non-secret configuration reference and run
+`npx prisma migrate deploy` from `web/` against the approved staging database.
 
-### 3b. Google sign-in (needed on a server)
+### Access and roles
 
-1. Go to [Google Cloud Console](https://console.cloud.google.com/) and create a project (a UNC-owned
-   project is best).
-2. Go to *APIs & Services* → *OAuth consent screen*. Choose **Internal** if UNC allows it, otherwise
-   **External**, and add the staff as test users.
-3. Go to *Credentials* → *Create credentials* → *OAuth client ID* → **Web application**. Add the
-   authorized redirect URI `http://localhost:3000/api/auth/callback/google`, plus
-   `https://<your-server>/api/auth/callback/google` once you have a server.
-4. Copy the ID and secret into `web/.env`:
-   ```
-   AUTH_GOOGLE_ID="....apps.googleusercontent.com"
-   AUTH_GOOGLE_SECRET="..."
-   ```
+Use a department-approved Google authentication application and its configured callback, or follow
+the university approval process for ONYEN. The signed-in account needs a workspace grant. Bootstrap
+the first Google-verified administrator with `ADMIN_EMAILS`. That administrator manages Faculty,
+Scheduler, Administrator, and Viewer access in **Email access and departments**. Scheduling staff
+can edit the term plan and handle reports. Faculty can review available data and manage their own
+eligible local bookings. ONYEN production onboarding requires a separate IAM approval.
+[ONYEN onboarding](docs/ONYEN_SSO_ONBOARDING.md)
 
-### 3c. Room Google Calendars
+### One Google Calendar per room
 
-The app reads each room's calendar. A calendar named like `FB009 seats 80` becomes room FB009. Seat counts
-and room types are in `web/config/rooms.json`, which you can edit.
+Use the department's calendar identity and the approved calendar map. A visible room calendar named
+like `FB009 seats 80` is matched to FB009. Confirm each room's ID, name, capacity, and time zone with
+the department. Configure `GOOGLE_CALENDAR_MODE=live` and inject the approved OAuth settings through
+the secret store. Once the integration identity is configured, `npm run cli -- google calendars` verifies
+its recognized room mappings in the isolated staging database.
 
-1. In the same Cloud project, go to *Library* and enable **Google Calendar API** and **Google Sheets API**.
-2. Go to *Credentials* → *Create credentials* → *OAuth client ID* → **Desktop app**.
-3. In `web/.env`:
-   ```
-   GOOGLE_CALENDAR_MODE="live"
-   GOOGLE_OAUTH_CLIENT_ID="....apps.googleusercontent.com"
-   GOOGLE_OAUTH_CLIENT_SECRET="..."
-   ```
-4. Sign in as an account that can see the room calendars. They must be in its Google Calendar list.
-   ```bash
-   npm run cli -- google login        # opens the browser; the token stays in web/.secrets/
-   npm run cli -- google calendars    # lists the calendars it recognized as rooms
-   ```
+Keep `GOOGLE_CALENDAR_WRITE=false` during read-only verification. For authorized write tests, use a
+separate test calendar, the approved scope, and **Update Google Calendar…** to preview changes.
+Read the result back in the target room's calendar. The archived real API test verified one fictional
+booking in a private sandbox. Department calendar coverage and write acceptance are separate checks.
+[Google Calendar hand-off](docs/GOOGLE_CALENDAR_HANDOFF.md)
 
-**Writing to the calendars is off** until you set `GOOGLE_CALENDAR_WRITE="true"` and run
-`npm run cli -- google login` again. Leave it off until you have tried the app on the real data.
+### 25Live and the annual schedule
 
-### 3d. 25Live courses
+For the ITS **Reservations by Date** CSV, set `TWENTYFIVE_LIVE_MODE=file` and point
+`TWENTYFIVE_LIVE_FILE` at the approved, locally stored export. Use `npm run cli -- import` for the
+25Live snapshot. It loads course meetings and other exported timed events into the scheduling
+database. Record its capture date and covered rooms. Direct 25Live API access still requires
+university approval. The app prepares Registrar change requests for staff to submit manually.
 
-There is no 25Live API access, so the app reads the **export file** from ITS (the "Reservations by
-Date" report, saved as CSV).
+For the supported yearly department schedule file, open **Administration → Yearly CSV import**,
+choose the year and upload the approved CSV. Review the identified terms, rows, courses, bookings
+and source coverage before confirming. [Yearly CSV guide](docs/ANNUAL_CSV.md)
 
-1. Save the file somewhere outside the repository, or in `web/data/` (that folder is never committed).
-2. In `web/.env`:
-   ```
-   TWENTYFIVE_LIVE_MODE="file"
-   TWENTYFIVE_LIVE_FILE="data/ResByDateExcel CompSci Reservations Fall26.csv"
-   ```
-3. Load it:
-   ```bash
-   npm run cli -- import --prune      # --prune only the first time, to drop the dummy courses
-   ```
+### The department's planning sheet
 
-### 3e. The events spreadsheet (optional)
+The app's **Term planner** is the editing workspace. On the authorized deployment, set
+`SHEETS_MODE=live`, the approved `GOOGLE_SHEET_ID`, and `GOOGLE_SHEET_PLAN_TAB=Plan`.
+Use `GOOGLE_SHEET_PLAN_ONLY=true` to publish only the generated Plan tab after saved edits or imports.
+The editable source tab is optional. Set `GOOGLE_SHEET_PLAN_INPUT_TAB=Plan Input` to read staff's
+proposed rows. Keep it separate from both generated tabs, `Plan` and `Events`. Include the usual
+planning columns and a `Term` column, such as `2027SP`. The Google identity needs read access to
+preview the source and edit access to publish the generated tab.
 
-After every change, the app rewrites two tabs of a Google Sheet. The **Events** tab has every class and
-booking, and the **Plan** tab has the term plan in the planning sheet's columns. The app is the source of
-truth: edit in the app, not in those tabs.
+To move next-term work in from the old sheet, copy the header and rows into **Import from sheet…**
+or choose **Connected Google Sheet** for the configured input tab. Enter the term and its first and
+last class dates if it has no meetings yet. Click **Check rows**, check what will be added, changed or skipped,
+and confirm the preview. If the sheet or plan changed in the meantime, review a fresh preview.
+Saved edits in the app refresh the generated Plan tab when publishing is enabled. Sheet edits
+reach the app after staff review and import. Use a separate fictional sheet or the mock adapter
+for training.
 
-```
-SHEETS_MODE="live"
-GOOGLE_SHEET_ID="<the long id in the sheet's URL>"
-```
+## 3. Use the workspace
 
-The signed-in Google account needs edit access to the sheet. Run `npm run cli -- google login` again
-after turning this on.
+| Task | Steps |
+| --- | --- |
+| Check a room | Start in Calendar. Search by room, building, time, or seating need. Use **Rooms by time** or **Week calendar** and open a booking to see the source. Check coverage before treating a time as available. |
+| Reserve or change a booking | Use **Reserve a room** for a date or recurrence, review any clash, then save. Eligible local bookings offer edit or cancel. |
+| Review conflicts and capacity | Open **Problems** or a flagged calendar event. Choose **Resolve conflict…** for available moves or cancellations. Check both source records when the Calendar and 25Live disagree. |
+| Plan next term | Open **Plan → Open term planner**. Select the term and switch between **Table**, **Week calendar**, and **Rooms by time**. Copy a prior term as drafts, paste planning-sheet rows, or **Add section**. The term, course, section, room, and time identify the proposed meeting. |
+| Edit a section | Click a row or event to open the editor. In a calendar view, drag an existing meeting to propose a move or drag across free time to open a new-section draft. Review overlap, capacity, and changes against 25Live before saving. **Cap** records expected enrollment. A blank room means **Registrar assigns**. Enter a campus room such as Carroll 0111 if already assigned. |
+| Update room calendars | Mark the reviewed section **Confirmed**. Use **Update Google Calendar…** to preview term publication. Choose **Include 25Live room holds** to add recorded non-course occupancy in the selected term. Check unmapped rooms, unsupported dates, and errors. Verify the resulting events in the mapped calendars. |
+| Request a Registrar change | Before the applicable cutoff, use ConnectCarolina. After the cutoff, select the section, choose **Request 25Live change**, and copy the prepared text into the Registrar's form. Mark the request submitted after sending it through the approved channel. A later source import can confirm the match. [Registrar request form](https://unc-ch.formstack.com/forms/classroom_scheduling_request_form) |
+| Ask the Assistant | Check a time, look up a course, or explain a conflict. An available recorded slot can open a prefilled booking form for review. For COMP 301-001 in 2026FA, compare same-time rooms, then preview and send a short report. Scheduling staff find reports under **Requests** and can ask the Assistant for an allocation draft from the term planner. |
 
-### 3f. Load everything and start
+## 4. Each term
 
-```bash
-npm run cli -- refresh     # rooms and bookings from Google Calendar, courses from 25Live
-npm run cli -- problems    # quick check: conflicts and too-small rooms
-npm run dev                # http://localhost:3000
-```
+1. Copy the previous term as drafts or review imported planning-sheet rows.
+2. Check course and section identity, room size, availability, source differences and exceptions.
+3. Confirm the plan and publish its reviewed Plan tab when the department uses that sheet.
+4. Submit required changes through the Registrar's process and import the next approved 25Live export.
+5. Preview and publish the approved room calendar updates, then verify the affected event or section.
 
-## 4. Using the app
+## 5. Host, maintain and back up
 
-### Schedule page (`/`)
-
-- **Problems** at the top lists double bookings, too-small rooms, and Google Calendar copies of a class
-  that don't match 25Live. **Resolve…** keeps one side and moves the class to a free room, or cancels the
-  booking. It checks first, then saves.
-- **Find a room**: type a room (`SN014`, `FB`) or a need, such as
-  `Wednesday 1:15 min class with capacity at least 50` or `TR at 2pm 40+ seats`.
-- **Rooms by time** shows one day, one row per room. **Week calendar** shows a room's week. Click a booking
-  for its details.
-- **Reserve a room** books a room once or weekly, after checking that it's free. Click your booking to
-  edit or cancel it.
-
-### Term planner (`/planner`)
-
-- Pick the term. Each row is one meeting of a section: course, section, meeting pattern, instructor,
-  room, cap, status, and note. A blank room means **Registrar assigns**. You can also type a campus room
-  such as `Carroll 0111`.
-- **Add section**, or click a row to edit it. Conflicts, capacity, and differences from 25Live are shown
-  as you type. A section with a conflict can be saved as a Draft, but not as Confirmed.
-- **Week calendar** and **Rooms by time** edit the same plan. Drag a section to another time or room, or
-  drag across empty time to add one. Nothing is saved until you click Save.
-- **Import from sheet…**: copy rows from the old planning sheet, including the header row, and paste them.
-  It shows what would be added or updated before saving.
-- **New term plan…** copies an earlier term into a new one as Drafts. **Delete term plan…** removes a
-  plan. Sections that 25Live already has are never deleted.
-- **Status**: Draft → Confirmed → 25Live change requested → In 25Live. "In 25Live" is set by itself
-  once an import shows 25Live has the section exactly as planned.
-
-### Getting changes out
-
-- **Update Google Calendar…** puts every section that is Confirmed or further along on its room's
-  calendar. It shows a preview first. The department's own events for a class are updated, never
-  duplicated or deleted.
-- **Request 25Live change**: select rows and click the button. Before the Registrar's deadline, make the
-  change in ConnectCarolina yourself. After the deadline, copy the text into the
-  [Classroom Scheduling Request form](https://unc-ch.formstack.com/forms/classroom_scheduling_request_form),
-  then click **Mark as requested**.
-
-## 5. Each term
-
-1. **New term plan…** (copy last year's same term), or **Import from sheet…**.
-2. Fix the problems the planner shows. Mark sections Confirmed.
-3. Enter the changes in ConnectCarolina before the deadline, or use **Request 25Live change** after it.
-4. When ITS sends a new 25Live export, point `TWENTYFIVE_LIVE_FILE` at it and run
-   `npm run cli -- import`. Sections 25Live now has as planned turn "In 25Live".
-5. **Update Google Calendar…** once the plan is final.
-
-## 6. Run it on a server
-
-So staff can use it from a browser without running anything themselves. Our recommendation is
-**Carolina CloudApps** (UNC ITS, free for UNC). Ask ITS for a project that runs a container and
-PostgreSQL. A CS department server with Docker works the same way.
-
-The repository includes a ready-to-run container (`web/Dockerfile`). On any machine with Docker:
+The included Docker recipe is a starting point for a department-controlled host. Confirm the
+approved HTTPS host, database, backups, and secret storage with UNC IT. In `web/`, the Compose
+app profile uses the server's configured environment and publishes its application port on
+loopback. Configure the approved HTTPS proxy in front of that port. Keep demo access and external
+writes disabled until the deployment administrator approves the respective settings.
 
 ```bash
 cd web
-# web/.env: fill in sections 3a–3e, then also set
-#   AUTH_URL="https://<your-server>"
 docker compose --profile app up -d --build
 ```
 
-The app runs on port **8080**, with its own PostgreSQL. It applies database updates by itself when it
-starts. To run CLI commands on the server, use
-`docker compose exec app npm run cli -- <command>`. The Google token (`web/.secrets/`) and 25Live files
-(`web/data/`) are shared with the container.
+The app container applies migrations at startup. Take an approved PostgreSQL backup before a
+migration or bulk import. Use a separate staging database to verify restores. Refer to the
+department's backup and troubleshooting process for actual production or cloud credentials.
+[Installation and technical reference](README.md)
 
-On a server, people must sign in with Google (section 3b). `AUTH_DEV_ADMIN` does nothing there.
+## Troubleshooting
 
-To update to a newer version: `git pull`, then run `docker compose --profile app up -d --build` again.
-
-## 7. Backups
-
-```bash
-cd web
-docker compose exec -T db pg_dump -U comp523 -Fc scheduling > backup-$(date +%F).dump    # save
-docker compose exec -T db pg_restore -U comp523 -d scheduling --clean < backup-2026-12-01.dump   # restore
-```
-
-Make a backup before importing a new 25Live file or deleting a term plan.
-
-## 8. Safety rules built into the app
-
-- Writing to the real Google Calendars stays off until you turn it on (`GOOGLE_CALENDAR_WRITE`).
-- The app never deletes other people's Google Calendar events. Cancelling one only hides it in the app.
-- Every bulk change (calendar update, sheet import, change request) shows a preview first.
-- 25Live is never changed by the app. It only writes the request text.
-- Every change is recorded with who made it (`npm run cli -- history`).
-
-## 9. Troubleshooting
-
-| Problem | Fix |
+| Symptom | Check |
 | --- | --- |
-| `Docker is installed but not running` | Open Docker Desktop, wait until it says running, run the command again. |
-| `Missing script: "dev:demo"` | Use `npm run demo` from the top folder, or `npm run dev:demo` from `web/`. |
-| Port 3000 or 5432 already in use | Another app is using it. Stop it, or stop an old copy of this app with Ctrl+C. |
-| Google says the app is blocked | UNC may limit third-party apps. Use a UNC-owned Cloud project with an "Internal" consent screen, or ask ITS. |
-| A room calendar is missing | Add it to the signed-in account's Google Calendar list, then `npm run cli -- google calendars`. |
-| "View only" in the planner | Sign in with an email listed in `ADMIN_EMAILS`. |
-| Dummy data got changed | `npm run demo:reset`. Only the demo database is reset. |
-
-Never run `npm run db:seed` on a computer that has real data: it wipes the main database and reloads
-it from the sources in `web/.env`. Use `npm run demo:reset` for the demo.
+| Setup cannot find or start Docker | Start a local Docker Desktop context or use the documented local PostgreSQL option. |
+| Port 3000 or 5432 is busy | Check which local service uses it. Avoid stopping or resetting any department database. |
+| Demo reset cannot find its receipt | Use the checkout and disposable database that initialized the demo. A separately provisioned database keeps its own reset procedure. |
+| View-only plan | Sign in with the correct approved workspace role. Ask an Administrator to verify your grant. |
+| Room calendar missing | Have the integration identity check its authorized calendar list and confirm the room-to-calendar mapping. |
+| Sheet unavailable or update fails | Verify the configured sheet/tab and permission with the sheet owner. Continue editing in the app and review the failure before repeating a publication. |
+| Source does not establish current occupancy | Check its date and coverage with the scheduling office. Use the report to request verification. |

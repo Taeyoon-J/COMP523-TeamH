@@ -1,11 +1,42 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { ConflictGroup, ConflictSideInfo } from "@/lib/schedule-data";
+import type { ConflictCaseSummary } from "@/lib/conflict-cases";
+import Link from "next/link";
 import { roomAvailability, type BusySlot } from "@/lib/room-search";
 import { formatDays, formatTimeRange } from "@/lib/scheduling";
 import type { BookingDialogState, BookingRoom } from "./BookingDialog";
+import type { CalendarItem } from "./ScheduleCalendar";
 import { followUps, sendJson } from "./schedule-actions";
+import SchedulingCaseReport from "./SchedulingCaseReport";
+
+function FacultyReports({ meetings }: { meetings: string }) {
+  const [cases, setCases] = useState<ConflictCaseSummary[]>([]);
+  useEffect(() => {
+    if (!meetings) return;
+    const request = new AbortController();
+    const responses = meetings.split(",").map(async meetingId => {
+      const response = await fetch(`/api/conflicts/cases?${new URLSearchParams({ meetingId })}`, { cache: "no-store", signal: request.signal });
+      if (!response.ok) return [];
+      const payload: { cases: ConflictCaseSummary[] } = await response.json();
+      return payload.cases;
+    });
+    void Promise.allSettled(responses).then(results => {
+      if (request.signal.aborted) return;
+      setCases(results.flatMap(result => result.status === "fulfilled" ? result.value : []));
+    });
+    return () => request.abort();
+  }, [meetings]);
+  if (!cases.length) return null;
+  return <section className="scheduling-case-resolution" aria-label="Faculty report">
+    <h3>Faculty report{cases.length > 1 ? "s" : ""}</h3>
+    {cases.map(item => <div key={item.id}>
+      <SchedulingCaseReport report={item.report}/>
+      <Link className="ui-button ui-button-subtle" href={`/planner${item.term ? `?${new URLSearchParams({ term: item.term })}` : ""}#scheduling-requests`}>Open scheduling requests</Link>
+    </div>)}
+  </section>;
+}
 
 /**
  * Resolve a room conflict (FR-5): keep one side and move or cancel the other, or clear both and book
@@ -16,7 +47,7 @@ export default function ResolveDialog({
   rooms,
   busyByRoom,
   range,
-  enrollmentOf,
+  itemOf,
   onClose,
   onDone,
   onReplace,
@@ -25,12 +56,13 @@ export default function ResolveDialog({
   rooms: (BookingRoom & { category: string | null })[];
   busyByRoom: Map<string, (BusySlot & { id: string })[]>;
   range: { from: string; to: string };
-  enrollmentOf: (meetingId: string) => number;
+  itemOf: (id: string) => CalendarItem | undefined;
   onClose: () => void;
   onDone: (messages: string[]) => void;
   onReplace: (state: BookingDialogState) => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const headingId = useId();
   const [keepIndex, setKeepIndex] = useState<0 | 1 | null>(null);
   const [moveTo, setMoveTo] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
@@ -52,6 +84,7 @@ export default function ResolveDialog({
 
   if (!group) return <dialog ref={ref} className="hidden" />;
 
+  const reportsFor = [...new Set(group.sides.filter(side => side.kind === "course").flatMap(side => side.ids))].join(",");
   const other = keepIndex === null ? null : group.sides[keepIndex === 0 ? 1 : 0];
   const when = group.dates.length
     ? group.dates.length === 1
@@ -63,7 +96,7 @@ export default function ResolveDialog({
   const moveOptions =
     other?.kind === "course"
       ? rooms
-          .filter((r) => r.name !== group.roomName && r.capacity >= enrollmentOf(other.ids[0]))
+          .filter((r) => r.name !== group.roomName && r.capacity >= (itemOf(other.ids[0])?.edit.enrollment ?? 0))
           .filter(
             (r) =>
               roomAvailability(
@@ -115,6 +148,7 @@ export default function ResolveDialog({
   return (
     <dialog
       ref={ref}
+      aria-labelledby={headingId}
       onClose={onClose}
       onClick={(e) => e.target === e.currentTarget && onClose()}
       className="m-auto w-[min(44rem,calc(100vw-2rem))] rounded-lg p-0 shadow-xl backdrop:bg-black/40"
@@ -122,7 +156,7 @@ export default function ResolveDialog({
       <div className="space-y-4 p-5 text-sm text-zinc-800">
         <div className="flex items-start justify-between gap-4">
           <div>
-            <h2 className="text-lg font-semibold text-zinc-900">{group.duplicate ? `Booked twice in ${group.roomName}` : `Conflict in ${group.roomName}`}</h2>
+            <h2 id={headingId} className="text-lg font-semibold text-zinc-900">{group.duplicate ? `Booked twice in ${group.roomName}` : `Conflict in ${group.roomName}`}</h2>
             <p className="text-zinc-500">
               {formatDays(group.days)} {group.time} · {when}
             </p>
@@ -132,13 +166,20 @@ export default function ResolveDialog({
           </button>
         </div>
 
+        {reportsFor && <FacultyReports key={reportsFor} meetings={reportsFor}/>}
+        {group.dates.length > 1 && (
+          <details className="rounded border border-zinc-200 px-3 py-2">
+            <summary className="cursor-pointer font-medium">Affected dates in loaded records</summary>
+            <p className="mt-2 text-zinc-600">{group.dates.map((date) => date.toISOString().slice(0, 10)).join(", ")}</p>
+          </details>
+        )}
         <p className="text-zinc-600">Pick the one to keep in {group.roomName}:</p>
         <div className="grid gap-3 sm:grid-cols-2">
           {group.sides.map((side, i) => (
             <SideCard
               key={i}
               side={side}
-              enrollment={side.kind === "course" ? enrollmentOf(side.ids[0]) : null}
+              item={itemOf(side.ids[0])}
               selected={keepIndex === i}
               onKeep={() => {
                 setKeepIndex(i as 0 | 1);
@@ -194,18 +235,37 @@ export default function ResolveDialog({
   );
 }
 
-function SideCard({ side, enrollment, selected, onKeep }: { side: ConflictSideInfo; enrollment: number | null; selected: boolean; onKeep: () => void }) {
+function SideCard({ side, item, selected, onKeep }: { side: ConflictSideInfo; item: CalendarItem | undefined; selected: boolean; onKeep: () => void }) {
+  const enrollment = item?.edit.enrollment;
+  const sourceRows = item?.details.rows.filter(({ label }) => ["Source", "Last synced", "Instructor", "Course identity"].includes(label)) ?? [];
+  const calendarLink = item?.edit.source === "GOOGLE_CALENDAR" ? item.details.link : null;
+  const showCalendarLink = calendarLink && /^https:\/\/(?:calendar\.google\.com|www\.google\.com)\/calendar\//.test(calendarLink);
   return (
-    <div className={`space-y-2 rounded border p-3 ${selected ? "border-emerald-500 bg-emerald-50" : "border-zinc-200"}`}>
+    <div className={`min-w-0 space-y-2 rounded border p-3 ${selected ? "border-emerald-500 bg-emerald-50" : "border-zinc-200"}`}>
       <span className={`inline-block rounded px-2 py-0.5 text-xs font-medium ${side.kind === "course" ? "bg-sky-100 text-sky-800" : "bg-zinc-100 text-zinc-700"}`}>
         {side.kind === "course" ? "Course" : "Room booking"}
       </span>
-      <p className="font-medium text-zinc-900">{side.label}</p>
+      <p className="font-medium text-zinc-900 [overflow-wrap:anywhere]">{side.label}</p>
       <p className="text-zinc-500">
         {formatDays(side.days)} {formatTimeRange(side.startMinute, side.endMinute)}
-        {enrollment !== null && ` · ${enrollment} students`}
+        {enrollment != null && ` · ${enrollment} students`}
         {side.kind === "reservation" && side.ids.length > 1 && ` · ${side.ids.length} dates`}
       </p>
+      {sourceRows.length > 0 && (
+        <dl className="space-y-1 text-xs">
+          {sourceRows.map(({ label, value }) => (
+            <div key={label} className="flex flex-wrap gap-x-2">
+              <dt className="text-zinc-500">{label}</dt>
+              <dd className="min-w-0 [overflow-wrap:anywhere]">{value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {showCalendarLink && (
+        <a href={calendarLink} target="_blank" rel="noreferrer" className="block text-xs text-[var(--accent)] underline underline-offset-2">
+          Open in Google Calendar
+        </a>
+      )}
       <button type="button" onClick={onKeep} aria-pressed={selected} className={`rounded px-3 py-1 ${selected ? "bg-emerald-700 text-white" : "border border-zinc-300 hover:bg-zinc-50"}`}>
         {selected ? "Keeping this" : "Keep this one"}
       </button>

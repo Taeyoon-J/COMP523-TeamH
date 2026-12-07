@@ -1,4 +1,4 @@
-import { adminAction } from "@/lib/api";
+import { plannerAction as adminAction } from "@/app/api/planner/action";
 import { prepareChangeRequest } from "@/services/planner";
 import { RequestBody } from "../schema";
 

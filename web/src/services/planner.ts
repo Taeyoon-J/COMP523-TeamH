@@ -1,9 +1,10 @@
 // Planner: the department's term plan, edited here instead of in a spreadsheet. Every row is a course
 // meeting, so the conflict and capacity checks, the calendars and the change log all apply to plans too.
-import type { Course, Meeting, Room } from "@prisma/client";
+import type { Course, Meeting, Prisma, Room } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import {
   changeRequestText,
+  campusRoomKey as campusKey,
   compareTerms,
   effectiveStatus,
   parsePlanSheet,
@@ -16,13 +17,17 @@ import {
   type PlanSlot,
   type PlanStatus,
 } from "@/lib/plan";
-import { checkCapacity, conflictsForProposal, formatDays, meetingsConflict, formatTimeRange, toDateString, type Weekday } from "@/lib/scheduling";
+import { checkCapacity, conflictsForProposal, formatDays, meetingDatesFor, meetingsConflict, formatTimeRange, toDateString, weekdayOf, WEEKDAYS, type Weekday } from "@/lib/scheduling";
 import { ServiceError } from "./errors";
 import { courseLabel } from "./labels";
 import { loadOccupants } from "./occupancy";
+import { isISODate } from "@/lib/planner-validation";
+import { withRoomOccupancyWrite } from "./occupancy-write";
 import { getCalendarClient } from "@/integrations/google-calendar";
+import { integrationMode } from "@/integrations/types";
 import { pushMeetingsToCalendar, removeMeetingEvents } from "./google-calendar-sync";
 import { syncSheet, type SheetSyncResult } from "./sheet-sync";
+import { syncTwentyFiveLiveReservationsToCalendar, type TwentyFiveLiveHoldSyncResult } from "./twentyfive-live-calendar-sync";
 
 type MeetingRow = Meeting & { course: Course; room: Room | null };
 
@@ -65,7 +70,7 @@ export interface SaveResult {
 
 const calendarWritable = () => {
   try {
-    return getCalendarClient().canWrite;
+    return integrationMode("GOOGLE_CALENDAR_MODE") !== "off" && getCalendarClient().canWrite;
   } catch {
     return false;
   }
@@ -78,7 +83,7 @@ const calendarWritable = () => {
  */
 async function syncSectionToCalendar(
   meeting: { id: string; externalId: string | null; googleEventId: string | null; planStatus: PlanStatus },
-  before: { roomId: string | null; days: Weekday[]; startMinute: number; planStatus: PlanStatus } | null,
+  before: { roomId: string | null; days: Weekday[]; startMinute: number; endMinute: number; startDate: Date; endDate: Date; meetingDates: string[]; excludedDates: string[]; planStatus: PlanStatus } | null,
   slotChanged: boolean,
 ): Promise<{ ok: boolean; message: string } | undefined> {
   const draft = meeting.planStatus === "DRAFT";
@@ -94,7 +99,10 @@ async function syncSectionToCalendar(
       await prisma.meeting.update({ where: { id: meeting.id }, data: { googleEventId: null } });
       return { ok: true, message: r.removed ? "Back to Draft: removed its Google Calendar event." : "Back to Draft: the department's calendar event was left as it is." };
     }
-    const previous = before ? new Map([[meeting.id, { roomId: before.roomId, days: before.days, startMinute: before.startMinute }]]) : undefined;
+    const previous = before ? new Map([[meeting.id, {
+      roomId: before.roomId, days: before.days, startMinute: before.startMinute, endMinute: before.endMinute,
+      startDate: before.startDate, endDate: before.endDate, meetingDates: before.meetingDates, excludedDates: before.excludedDates,
+    }]]) : undefined;
     const p = await pushMeetingsToCalendar([meeting.id], { previous });
     if (p.failures.length) return { ok: false, message: `Saved, but Google Calendar wasn't updated: ${p.failures[0]}` };
     const where = `(${p.mode})`;
@@ -130,21 +138,21 @@ export async function planTerms(): Promise<string[]> {
 }
 
 /** The same campus room however it was typed: "Carroll 0111", "carroll  0111". */
-export const campusKey = (name: string) => `campus:${name.replace(/[\s-]+/g, "").toUpperCase()}`;
+export { campusRoomKey as campusKey } from "@/lib/plan";
 
 /** Planned sections in a campus room. We don't see that room's other bookings, only our own sections. */
-async function campusOccupants(campusRoom: string, excludeMeetingId?: string) {
+async function campusOccupants(campusRoom: string, excludeMeetingId?: string, database: Prisma.TransactionClient = prisma) {
   const key = campusKey(campusRoom);
-  const meetings = await prisma.meeting.findMany({ where: { roomId: null, campusRoom: { not: null }, id: excludeMeetingId ? { not: excludeMeetingId } : undefined }, include: { course: true } });
+  const meetings = await database.meeting.findMany({ where: { roomId: null, campusRoom: { not: null }, id: excludeMeetingId ? { not: excludeMeetingId } : undefined }, include: { course: true } });
   return meetings.filter((m) => campusKey(m.campusRoom!) === key).map((m) => ({ ...m, roomId: key, label: courseLabel(m.course) }));
 }
 
 /** Checks a proposed section against everything else; nothing is saved. */
-async function checkSection(input: SectionInput, existing: MeetingRow | null): Promise<SectionCheck> {
+async function checkSection(input: SectionInput, existing: MeetingRow | null, database: Prisma.TransactionClient = prisma): Promise<SectionCheck> {
   if (input.endMinute <= input.startMinute) throw new ServiceError("End time must be after start time.");
-  if (input.endDate < input.startDate) throw new ServiceError("The last class day is before the first.");
-  if (!input.days.length) throw new ServiceError("Pick at least one day.");
-  const room = input.roomId ? await prisma.room.findUnique({ where: { id: input.roomId } }) : null;
+  assertDateRange(input.startDate, input.endDate);
+  if (!input.days.length || input.days.some((day) => !WEEKDAYS.includes(day))) throw new ServiceError("Pick at least one valid day.");
+  const room = input.roomId ? await database.room.findUnique({ where: { id: input.roomId } }) : null;
   if (input.roomId && !room) throw new ServiceError("Room not found.");
 
   const campusRoom = input.roomId ? null : input.campusRoom?.trim() || null;
@@ -157,11 +165,12 @@ async function checkSection(input: SectionInput, existing: MeetingRow | null): P
     endMinute: input.endMinute,
     startDate: new Date(`${input.startDate}T00:00:00Z`),
     endDate: new Date(`${input.endDate}T00:00:00Z`),
+    ...sectionRecurrence(input, existing),
   };
   const occupants = input.roomId
-    ? await loadOccupants({ roomId: input.roomId, excludeMeetingId: existing?.id })
+    ? await loadOccupants({ roomId: input.roomId, excludeMeetingId: existing?.id }, database)
     : campusRoom
-      ? await campusOccupants(campusRoom, existing?.id)
+      ? await campusOccupants(campusRoom, existing?.id, database)
       : [];
   const labelById = new Map(occupants.map((o) => [o.id, o.label]));
   // A booking stored one row per date clashes once per date; name it once.
@@ -187,78 +196,102 @@ function describe(m: { days: Weekday[]; startMinute: number; endMinute: number; 
   return `${formatDays(m.days)} ${formatTimeRange(m.startMinute, m.endMinute)}, ${m.room?.name ?? m.campusRoom ?? "Registrar assigns"}`;
 }
 
+function assertDateRange(start: string, end: string) {
+  if (!isISODate(start) || !isISODate(end)) throw new ServiceError("Use valid calendar dates (YYYY-MM-DD).");
+  if (end < start) throw new ServiceError("The last class day is before the first.");
+  if ((Date.parse(end) - Date.parse(start)) / 86_400_000 >= 366) throw new ServiceError("A term plan may span at most 366 days.");
+}
+
+/** Preserve source occurrences unless staff explicitly select another weekly pattern/range. */
+function sectionRecurrence(input: SectionInput, existing: MeetingRow | null) {
+  const sameDays = existing && WEEKDAYS.every((day) => existing.days.includes(day) === input.days.includes(day));
+  if (existing && sameDays && toDateString(existing.startDate) === input.startDate && toDateString(existing.endDate) === input.endDate) {
+    return { meetingDates: existing.meetingDates, excludedDates: existing.excludedDates };
+  }
+  const excludedDates = (existing?.excludedDates ?? []).filter((date) => date >= input.startDate && date <= input.endDate && input.days.includes(weekdayOf(new Date(`${date}T00:00:00Z`))));
+  const meetingDates = meetingDatesFor({ startDate: input.startDate, endDate: input.endDate, days: input.days, excludedDates });
+  if (!meetingDates.length) throw new ServiceError("The selected weekdays have no remaining meeting dates in this date range.");
+  return { meetingDates, excludedDates };
+}
+
+const roomLockKey = (slot: { roomId: string | null; campusRoom?: string | null }) => slot.roomId ?? (slot.campusRoom ? campusKey(slot.campusRoom) : null);
+type SaveOptions = { actor: string; dryRun?: boolean; syncSheet?: boolean; syncCalendar?: boolean };
+
 /**
  * Adds a section (no `id`) or changes one. Conflicts don't block saving a draft, because rearranging a
  * plan often passes through one (swapping two rooms); they block marking it Confirmed or requested.
  */
-export async function saveSection(
-  id: string | null,
-  input: SectionInput,
-  options: { actor: string; dryRun?: boolean; syncSheet?: boolean; syncCalendar?: boolean },
-): Promise<SaveResult> {
-  const existing = id ? await prisma.meeting.findUnique({ where: { id }, include: { course: true, room: true } }) : null;
-  if (id && !existing) throw new ServiceError("Section not found.", 404);
-  if (existing && (existing.course.term !== input.term || existing.course.code !== input.code || existing.course.section !== input.section)) {
-    throw new ServiceError("Term, course and section can't be changed. Add a new section instead.");
-  }
-  if (!/^[A-Z]{2,5} \d{2,3}[A-Z]?$/.test(input.code)) throw new ServiceError('Course must look like "COMP 523".');
-  if (!input.section.trim()) throw new ServiceError("Section is required.");
-
-  const check = await checkSection(input, existing);
-  const result: SaveResult = { saved: false, id, check };
-  if (options.dryRun) return result;
-  if (check.conflicts.length && (check.status === "CONFIRMED" || check.status === "CHANGE_REQUESTED")) {
-    throw new ServiceError(`Resolve the conflict with ${check.conflicts[0].with} before marking this ${check.status === "CONFIRMED" ? "Confirmed" : "requested"}.`, 409, result);
-  }
-
-  const courseKey = { term: input.term, code: input.code, section: input.section.trim() };
-  const courseData = { title: input.title.trim(), instructorName: input.instructorName?.trim() || null, expectedEnrollment: input.expectedEnrollment };
-  const meetingData = {
-    roomId: input.roomId,
-    campusRoom: input.roomId ? null : input.campusRoom?.trim() || null,
-    days: input.days,
-    startMinute: input.startMinute,
-    endMinute: input.endMinute,
-    startDate: new Date(`${input.startDate}T00:00:00Z`),
-    endDate: new Date(`${input.endDate}T00:00:00Z`),
-    planStatus: check.status,
-    planNote: input.planNote?.trim() || null,
-    // A meeting that matches 25Live is 25Live data again; one that differs is a local plan, which a
-    // 25Live import leaves alone.
-    source: check.inLive && !check.differences.length ? ("TWENTYFIVE_LIVE" as const) : ("LOCAL" as const),
-  };
-
-  const room = input.roomId ? await prisma.room.findUnique({ where: { id: input.roomId } }) : null;
-  const after = { ...meetingData, room };
-  const logs: { field: string; oldValue: string | null; newValue: string | null }[] = [];
-  if (existing) {
-    if (describe(existing) !== describe(after)) logs.push({ field: "plan", oldValue: describe(existing), newValue: describe(after) });
-    if (existing.planStatus !== check.status) logs.push({ field: "status", oldValue: existing.planStatus, newValue: check.status });
-    if ((existing.planNote ?? null) !== meetingData.planNote) logs.push({ field: "note", oldValue: existing.planNote, newValue: meetingData.planNote });
-    for (const f of ["title", "instructorName", "expectedEnrollment"] as const) {
-      if (String(existing.course[f] ?? "") !== String(courseData[f] ?? "")) logs.push({ field: f, oldValue: String(existing.course[f] ?? ""), newValue: String(courseData[f] ?? "") });
+export async function saveSection(id: string | null, input: SectionInput, options: SaveOptions): Promise<SaveResult> {
+  assertDateRange(input.startDate, input.endDate);
+  const observed = id ? await prisma.meeting.findUnique({ where: { id }, include: { course: true, room: true } }) : null;
+  if (id && !observed) throw new ServiceError("Section not found.", 404);
+  const lockedRooms = [observed ? roomLockKey(observed) : null, roomLockKey(input)];
+  const execute = async (database: Prisma.TransactionClient, existing: MeetingRow | null) => {
+    if (existing && (existing.course.term !== input.term || existing.course.code !== input.code || existing.course.section !== input.section)) {
+      throw new ServiceError("Term, course and section can't be changed. Add a new section instead.");
     }
-  }
-
-  const saved = await prisma.$transaction(async (tx) => {
-    const course = await tx.course.upsert({ where: { term_code_section: courseKey }, create: { ...courseKey, ...courseData }, update: courseData });
+    if (!/^[A-Z]{2,5} \d{2,3}[A-Z]?$/.test(input.code)) throw new ServiceError('Course must look like "COMP 523".');
+    if (!input.section.trim()) throw new ServiceError("Section is required.");
+    const check = await checkSection(input, existing, database);
+    const result: SaveResult = { saved: false, id, check };
+    if (options.dryRun) return { result, saved: null, existing, slotChanged: false };
+    if (check.conflicts.length && (check.status === "CONFIRMED" || check.status === "CHANGE_REQUESTED")) {
+      throw new ServiceError(`Resolve the conflict with ${check.conflicts[0].with} before marking this ${check.status === "CONFIRMED" ? "Confirmed" : "requested"}.`, 409, result);
+    }
+    const courseKey = { term: input.term, code: input.code, section: input.section.trim() };
+    const courseData = { title: input.title.trim(), instructorName: input.instructorName?.trim() || null, expectedEnrollment: input.expectedEnrollment };
+    const recurrence = sectionRecurrence(input, existing);
+    const meetingData = {
+      roomId: input.roomId,
+      campusRoom: input.roomId ? null : input.campusRoom?.trim() || null,
+      days: WEEKDAYS.filter((day) => input.days.includes(day)),
+      startMinute: input.startMinute,
+      endMinute: input.endMinute,
+      startDate: new Date(`${input.startDate}T00:00:00Z`),
+      endDate: new Date(`${input.endDate}T00:00:00Z`),
+      ...recurrence,
+      planStatus: check.status,
+      planNote: input.planNote?.trim() || null,
+      source: check.inLive && !check.differences.length ? ("TWENTYFIVE_LIVE" as const) : ("LOCAL" as const),
+    };
+    const room = input.roomId ? await database.room.findUnique({ where: { id: input.roomId } }) : null;
+    const after = { ...meetingData, room };
+    const logs: { field: string; oldValue: string | null; newValue: string | null }[] = [];
     if (existing) {
-      const m = await tx.meeting.update({ where: { id: existing.id }, data: meetingData });
-      if (logs.length) await tx.changeLog.createMany({ data: logs.map((l) => ({ ...l, meetingId: m.id, changedBy: options.actor })) });
-      return m;
+      if (describe(existing) !== describe(after)) logs.push({ field: "plan", oldValue: describe(existing), newValue: describe(after) });
+      if (existing.planStatus !== check.status) logs.push({ field: "status", oldValue: existing.planStatus, newValue: check.status });
+      if ((existing.planNote ?? null) !== meetingData.planNote) logs.push({ field: "note", oldValue: existing.planNote, newValue: meetingData.planNote });
+      for (const field of ["title", "instructorName", "expectedEnrollment"] as const) {
+        if (String(existing.course[field] ?? "") !== String(courseData[field] ?? "")) logs.push({ field, oldValue: String(existing.course[field] ?? ""), newValue: String(courseData[field] ?? "") });
+      }
+      if (existing.meetingDates.join("|") !== recurrence.meetingDates.join("|") || existing.excludedDates.join("|") !== recurrence.excludedDates.join("|")) {
+        logs.push({ field: "meetingDates", oldValue: existing.meetingDates.join("|"), newValue: recurrence.meetingDates.join("|") });
+      }
     }
-    const m = await tx.meeting.create({ data: { ...meetingData, courseId: course.id } });
-    await tx.changeLog.create({ data: { meetingId: m.id, field: "plan", oldValue: null, newValue: `Added ${courseLabel(course)}: ${describe(after)}`, changedBy: options.actor } });
-    return m;
-  });
-
-  result.saved = true;
-  result.id = saved.id;
-  if (options.syncCalendar !== false) {
-    result.calendarSync = await syncSectionToCalendar(saved, existing, !existing || describe(existing) !== describe(after));
-  }
-  if (options.syncSheet !== false) result.sheetSync = await syncSheet();
-  return result;
+    const course = await database.course.upsert({ where: { term_code_section: courseKey }, create: { ...courseKey, ...courseData }, update: courseData });
+    const saved = existing
+      ? await database.meeting.update({ where: { id: existing.id }, data: meetingData })
+      : await database.meeting.create({ data: { ...meetingData, courseId: course.id } });
+    if (existing && logs.length) await database.changeLog.createMany({ data: logs.map((log) => ({ ...log, meetingId: saved.id, changedBy: options.actor })) });
+    if (!existing) await database.changeLog.create({ data: { meetingId: saved.id, field: "plan", oldValue: null, newValue: `Added ${courseLabel(course)}: ${describe(after)}`, changedBy: options.actor } });
+    result.saved = true;
+    result.id = saved.id;
+    const slotChanged = !existing || describe(existing) !== describe(after) || toDateString(existing.startDate) !== input.startDate || toDateString(existing.endDate) !== input.endDate || existing.meetingDates.join("|") !== recurrence.meetingDates.join("|");
+    return { result, saved, existing, slotChanged };
+  };
+  const outcome = options.dryRun
+    ? await execute(prisma, observed)
+    : await withRoomOccupancyWrite(lockedRooms, async (database) => {
+      const current = id ? await database.meeting.findUnique({ where: { id }, include: { course: true, room: true } }) : null;
+      if (id && !current) throw new ServiceError("Section not found.", 404);
+      if (current && !lockedRooms.includes(roomLockKey(current))) throw new ServiceError("This section moved while it was being edited. Reload it before saving.", 409);
+      return execute(database, current);
+    }, id ? { kind: "meeting", id } : undefined);
+  if (!outcome.saved) return outcome.result;
+  // Network integrations run only after the locked local decision has committed.
+  if (options.syncCalendar !== false) outcome.result.calendarSync = await syncSectionToCalendar(outcome.saved, outcome.existing, outcome.slotChanged);
+  if (options.syncSheet !== false) outcome.result.sheetSync = await syncSheet();
+  return outcome.result;
 }
 
 /** Deletes a section that only exists in the plan. 25Live's sections can't be deleted here. */
@@ -284,6 +317,7 @@ export async function copyTerm(
   input: { from: string; to: string; startDate: string; endDate: string; keepRooms: boolean },
   options: { actor: string },
 ): Promise<{ to: string; created: number; skipped: number; sheetSync?: SheetSyncResult }> {
+  assertDateRange(input.startDate, input.endDate);
   if (input.from === input.to) throw new ServiceError("Pick a different term to copy into.");
   if (input.endDate <= input.startDate) throw new ServiceError("The last class day must be after the first.");
   const meetings = await prisma.meeting.findMany({ where: { course: { term: input.from } }, include: { course: true }, orderBy: { createdAt: "asc" } });
@@ -404,10 +438,12 @@ export interface SheetImportLine {
  * have are left alone. With dryRun, nothing is saved and the result says what would happen.
  */
 export async function importPlanSheet(
-  input: { term: string; text: string; startDate?: string; endDate?: string },
+  input: { term: string; text: string; startDate?: string; endDate?: string; connectedSource?: boolean },
   options: { actor: string; dryRun?: boolean },
 ): Promise<{ lines: SheetImportLine[]; errors: string[]; added: number; updated: number; sheetSync?: SheetSyncResult }> {
-  const { rows, errors } = parsePlanSheet(input.text);
+  if ((input.startDate && !isISODate(input.startDate)) || (input.endDate && !isISODate(input.endDate))) throw new ServiceError("Use valid calendar dates (YYYY-MM-DD).");
+  if (input.startDate && input.endDate) assertDateRange(input.startDate, input.endDate);
+  const { rows, errors } = parsePlanSheet(input.text, undefined, input.connectedSource ? input.term : undefined);
   if (!rows.length && !errors.length) throw new ServiceError("Nothing to import: paste the sheet's rows, header row included.");
 
   const [rooms, termMeetings, titles] = await Promise.all([
@@ -431,7 +467,12 @@ export async function importPlanSheet(
     const label = `${row.code}-${row.section}`;
     const nth = used.get(label) ?? 0;
     used.set(label, nth + 1);
-    const existing = termMeetings.filter((m) => m.course.code === row.code && m.course.section === row.section)[nth] ?? null;
+    const matchingMeetings = termMeetings.filter((m) => m.course.code === row.code && m.course.section === row.section);
+    if (input.connectedSource && new Set(matchingMeetings.map(m => m.courseId)).size > 1) {
+      lines.push({ line: row.line, label, action: "error", detail: "Multiple courses share this section. Review the Class Number in Term Planner." });
+      continue;
+    }
+    const existing = matchingMeetings[nth] ?? null;
     const where = readSheetRoom(row.room, rooms.map((r) => r.name));
     const roomId = where.room ? rooms.find((r) => r.name === where.room)!.id : null;
     const note = [row.todo, row.status && readSheetStatus(row.status) === "DRAFT" ? `Sheet status: ${row.status}` : ""].filter(Boolean).join("\n") || null;
@@ -533,6 +574,7 @@ export async function deleteTermPlan(term: string, options: { actor: string }): 
 
 export interface TermCalendarResult {
   mode: string;
+  canApply: boolean;
   /** Sections Confirmed or further along that were checked. */
   checked: number;
   created: string[];
@@ -546,23 +588,34 @@ export interface TermCalendarResult {
   /** Drafts whose event (one this app added) comes off. */
   removedDrafts: number;
   failures: string[];
+  roomHolds?: TwentyFiveLiveHoldSyncResult;
 }
 
 /**
  * Puts a whole term on the room calendars: every section Confirmed or further along is added, moved, or
  * updated, and Drafts this app had put on a calendar come off. With dryRun, only says what would change.
  */
-export async function syncTermCalendar(term: string, options: { dryRun?: boolean }): Promise<TermCalendarResult> {
-  if (!calendarWritable()) throw new ServiceError("Google Calendar writes are off (GOOGLE_CALENDAR_WRITE is not true), so the room calendars can't be updated from here.");
-  const meetings = await prisma.meeting.findMany({ where: { course: { term } }, select: { id: true, planStatus: true, googleEventId: true, externalId: true } });
+export async function syncTermCalendar(term: string, options: { dryRun?: boolean; includeRoomHolds?: boolean }): Promise<TermCalendarResult> {
+  if (integrationMode("GOOGLE_CALENDAR_MODE") === "off") throw new ServiceError("Google Calendar is off.", 409);
+  const canApply = calendarWritable();
+  if (!options.dryRun && !canApply) throw new ServiceError("Google Calendar writes are off for these room calendars.", 403);
+  const meetings = await prisma.meeting.findMany({ where: { course: { term } }, select: { id: true, planStatus: true, googleEventId: true, externalId: true, startDate: true, endDate: true } });
   if (!meetings.length) throw new ServiceError(`${term} has no sections.`, 404);
+  const holdRange = options.includeRoomHolds ? {
+    from: meetings.map(m => toDateString(m.startDate)).sort()[0],
+    to: meetings.map(m => toDateString(m.endDate)).sort().at(-1)!,
+  } : undefined;
+  const checkedRoomHolds = holdRange ? await syncTwentyFiveLiveReservationsToCalendar({ ...holdRange, dryRun: true }) : undefined;
   const going = meetings.filter((m) => m.planStatus !== "DRAFT");
   const drafts = meetings.filter((m) => m.planStatus === "DRAFT" && m.googleEventId);
   const push = going.length ? await pushMeetingsToCalendar(going.map((m) => m.id), { dryRun: options.dryRun }) : null;
   const removed = drafts.length ? await removeMeetingEvents(drafts, { dryRun: options.dryRun }) : { removed: 0, kept: 0 };
   if (!options.dryRun && drafts.length) await prisma.meeting.updateMany({ where: { id: { in: drafts.map((m) => m.id) } }, data: { googleEventId: null } });
+  const roomHolds = holdRange && !options.dryRun
+    ? await syncTwentyFiveLiveReservationsToCalendar({ ...holdRange, dryRun: false }) : checkedRoomHolds;
   return {
     mode: push?.mode ?? getCalendarClient().mode,
+    canApply,
     checked: going.length,
     created: push?.created ?? [],
     moved: push?.moved ?? [],
@@ -572,5 +625,6 @@ export async function syncTermCalendar(term: string, options: { dryRun?: boolean
     skipped: push?.skipped ?? [],
     removedDrafts: removed.removed,
     failures: push?.failures ?? [],
+    ...(roomHolds && { roomHolds }),
   };
 }

@@ -1,5 +1,10 @@
 import { test, expect } from '@playwright/test';
 
+// Keep visible calendars on an actual teaching week, even when the suite runs after term ends.
+test.beforeEach(async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-11-02T17:00:00Z'));
+});
+
 // Adds a section to the Fall 2026 demo plan, checks the live conflict check, then deletes it again.
 test('the planner checks a new section as it is typed', async ({ page }) => {
   // A different course per browser, so the parallel runs don't clash.
@@ -19,11 +24,13 @@ test('the planner checks a new section as it is typed', async ({ page }) => {
   // COMP 301 is in SN011 on Mon/Wed 1:25–2:40.
   await dialog.getByLabel('Start').fill('13:25');
   await dialog.getByLabel('End').fill('14:40');
-  await expect(dialog.getByText('Conflict in SN011: COMP 301-001')).toBeVisible();
+  await expect(dialog.getByText(/^Conflict in SN011:.*COMP 301-001 \(Mon\/Wed\)/)).toBeVisible();
+  // Keep the differently timed calendar event in the occupancy check as well.
+  await expect(dialog.getByText(/^Conflict in SN011:.*COMP 301 001 \(Mon\/Wed\)/)).toBeVisible();
 
   await dialog.getByLabel('Start').fill('18:00');
   await dialog.getByLabel('End').fill('19:15');
-  await expect(dialog.getByText('SN011 is free then.')).toBeVisible();
+  await expect(dialog.getByText('No conflicts in loaded data for SN011 then.')).toBeVisible();
   await expect(dialog.getByText('Not in 25Live yet')).toBeVisible();
 
   // Confirmed sections go on the room's Google Calendar (the demo's fake calendar).
@@ -46,7 +53,7 @@ test('clicking a section on the planner calendar opens it for editing', async ({
   await page.getByRole('button', { name: /COMP 455-1 \/ / }).first().click();
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByRole('heading', { name: 'Edit COMP 455-001' })).toBeVisible();
-  await expect(dialog.getByText('FB007 is free then.')).toBeVisible();
+  await expect(dialog.getByText('No conflicts in loaded data for FB007 then.')).toBeVisible();
   await dialog.getByRole('button', { name: 'Cancel' }).click();
 });
 
@@ -82,7 +89,7 @@ test('a copied term plan can be deleted', async ({ page }) => {
   await dialog.getByLabel('First day of classes').fill(`${year}-08-19`);
   await dialog.getByLabel('Last day of classes').fill(`${year}-12-06`);
   await dialog.getByRole('button', { name: 'Copy sections' }).click();
-  await expect(page.getByRole('heading', { name: `Term Planner — ${to}` })).toBeVisible();
+  await expect(page.getByRole('heading', { name: `Term planner — ${to}` })).toBeVisible();
 
   await page.getByRole('button', { name: 'Delete term plan…' }).click();
   dialog = page.getByRole('dialog');
@@ -127,11 +134,14 @@ test('dragging a section on the rooms view moves it in the edit dialog', async (
   await dialog.getByRole('button', { name: 'Cancel' }).click();
 });
 
-// Google Calendar has COMP 301 at another time than 25Live: one notice, not a room conflict.
-test('a course at another time in Google Calendar is reported as a mismatch', async ({ page }) => {
+// A source mismatch needs review and must retain both source slots as occupied.
+test('a mismatched Google Calendar course stays visible to conflict checking', async ({ page }) => {
   await page.goto('/');
-  await expect(page.getByText(/Calendar doesn't match 25Live for COMP 301-001: Google Calendar has “COMP 301 001” Mon\/Wed 2:00 PM–3:15 PM in SN011/)).toBeVisible();
-  await expect(page.getByText(/Room conflict in SN011: COMP 301 001/)).toHaveCount(0);
+  const issues = page.locator('.problems-panel');
+  await issues.locator('summary').click();
+  await expect(issues.getByText("Calendar doesn't match 25Live for COMP 301-001", { exact: true })).toBeVisible();
+  await expect(issues.getByText(/Google Calendar has “COMP 301 001” Mon\/Wed 2:00 PM–3:15 PM in SN011/)).toBeVisible();
+  await expect(issues.locator('li').filter({ hasText: /COMP 301 001 overlaps COMP 550-001|COMP 550-001 overlaps COMP 301 001/ })).toBeVisible();
 });
 
 // The term's sections go on the room calendars only after a preview of what would change.
@@ -140,10 +150,11 @@ test('updating Google Calendar for a term shows a preview first', async ({ page 
   await page.getByRole('button', { name: 'Update Google Calendar…' }).click();
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByText(/change\(s\) to the demo \(mock\) calendars/)).toBeVisible();
-  // COMP 210's event is on SN014's calendar but 25Live has FB009; the department's COMP 301 event has the wrong time.
+  // A uniquely identified exact-time event can move; uncertain COMP 301 timing needs review.
   await expect(dialog.getByText("Move to another room's calendar (1)")).toBeVisible();
-  await expect(dialog.getByText('COMP 301-001 ("COMP 301 001")')).toBeVisible();
-  await expect(dialog.getByText('COMP 560-001: no room in our buildings')).toBeVisible();
+  await expect(dialog.getByText(/COMP 301-001: A related department calendar event has uncertain identity, dates or timing/)).toBeVisible();
+  await expect(dialog.getByText('Department events updated in place', { exact: false })).toHaveCount(0);
+  await expect(dialog.getByText(/COMP 560-001: no room in our buildings/)).toBeVisible();
   await expect(dialog.getByRole('button', { name: /^Apply \d+ change\(s\)$/ })).toBeEnabled();
   await dialog.getByRole('button', { name: 'Cancel' }).click();
 });

@@ -1,5 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
+const externalServer = process.env.COMP523_E2E_BASE_URL;
+
 /**
  * End-to-end tests for the scheduling app (tech talk demo).
  * The app runs on dummy data only: `npm run dev:demo` uses the scheduling_demo database,
@@ -8,25 +10,25 @@ import { defineConfig, devices } from '@playwright/test';
  */
 export default defineConfig({
   testDir: './e2e',
-  fullyParallel: true,
+  fullyParallel: false,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
-  workers: process.env.CI ? 1 : undefined,
+  workers: 1,
+  globalSetup: './e2e/global-setup.ts',
   reporter: 'html',
   use: {
-    baseURL: 'http://localhost:3000',
+    baseURL: externalServer ?? 'http://127.0.0.1:3000',
     trace: 'retain-on-failure',
   },
   projects: [
     { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
     { name: 'firefox', use: { ...devices['Desktop Firefox'] } },
-    // WebKit is left out: it can't run on our macOS 14.1 machines, and on CI it failed where the
-    // other two passed, with no way to reproduce it locally. Add it back with
-    // { name: 'webkit', use: { ...devices['Desktop Safari'] } } once it can be debugged.
+    // Chrome and Firefox match the team's reproducible CI setup. Opt in to WebKit locally.
+    ...(process.env.COMP523_E2E_WEBKIT === 'true' ? [{ name: 'webkit', use: { ...devices['Desktop Safari'] } }] : []),
   ],
-  webServer: {
+  webServer: externalServer ? undefined : {
     command: 'npm run dev:demo',
-    url: 'http://localhost:3000',
-    reuseExistingServer: !process.env.CI,
+    url: 'http://127.0.0.1:3000',
+    reuseExistingServer: false,
   },
 });

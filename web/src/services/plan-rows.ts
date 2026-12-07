@@ -20,7 +20,9 @@ export interface PlanRow {
   capacity: number | null;
   planned: PlanSlot;
   days: Weekday[];
-  source: "LOCAL" | "TWENTYFIVE_LIVE" | "GOOGLE_CALENDAR";
+  meetingDates: string[];
+  excludedDates: string[];
+  source: "LOCAL" | "TWENTYFIVE_LIVE" | "GOOGLE_CALENDAR" | "DEPARTMENT_TABLE";
   status: PlanStatus;
   note: string | null;
   requestedAt: string | null;
@@ -79,6 +81,8 @@ export async function loadPlanRows(term?: string): Promise<PlanRow[]> {
       capacity: m.room?.capacity ?? null,
       planned,
       days: m.days,
+      meetingDates: m.meetingDates,
+      excludedDates: m.excludedDates,
       source: m.source,
       status: m.planStatus,
       note: m.planNote,

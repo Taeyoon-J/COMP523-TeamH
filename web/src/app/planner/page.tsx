@@ -1,5 +1,9 @@
 import Link from "next/link";
-import { auth, devAdmin, isAdmin } from "@/auth";
+import { requireWorkspaceAccess } from "@/auth";
+import { connectedPlanInputEnabled } from "@/integrations/google-sheets";
+import { redirect } from "next/navigation";
+import AgentAssistant from "@/components/AgentAssistant";
+import SchedulingRequests from "@/components/SchedulingRequests";
 import Planner, { type PlannerRow } from "@/components/Planner";
 import type { CalendarItem } from "@/components/ScheduleCalendar";
 import { prisma } from "@/lib/prisma";
@@ -12,15 +16,18 @@ export const dynamic = "force-dynamic";
 
 /** The department's term plan: where next term's sections go, checked as they are edited. */
 export default async function PlannerPage({ searchParams }: { searchParams: Promise<{ term?: string }> }) {
-  const [{ term: asked }, session, terms, rooms] = await Promise.all([
+  // Gate the page before any course, room or plan query. API writes recheck the current grant.
+  const access = await requireWorkspaceAccess();
+  if (!access) redirect("/");
+  const canEdit = access.role === "ADMIN" || access.role === "SCHEDULER";
+  const canUseAgent = canEdit || access.role === "FACULTY";
+  const [{ term: asked }, terms, rooms] = await Promise.all([
     searchParams,
-    auth(),
     planTerms(),
     prisma.room.findMany({ orderBy: { name: "asc" }, select: { id: true, name: true, capacity: true, category: true } }),
   ]);
   const term = asked && terms.includes(asked) ? asked : (terms.at(-1) ?? null);
   const rows = term ? await loadPlanRows(term) : [];
-  const canEdit = Boolean(devAdmin()) || isAdmin(session?.user?.email);
 
   const plannerRows: PlannerRow[] = rows.map((r) => ({
     id: r.id,
@@ -52,6 +59,8 @@ export default async function PlannerPage({ searchParams }: { searchParams: Prom
     label: `${r.code}-${shortSection(r.section)}${r.instructor ? ` / ${r.instructor}` : ""}`,
     roomName: r.planned.roomName,
     days: r.planned.days,
+    meetingDates: r.meetingDates,
+    excludedDates: r.excludedDates,
     startMinute: r.planned.startMinute,
     endMinute: r.planned.endMinute,
     startRecur: r.planned.startDate,
@@ -83,22 +92,41 @@ export default async function PlannerPage({ searchParams }: { searchParams: Prom
   const first = rows.map((r) => r.planned.startDate).sort()[0];
   const last = rows.map((r) => r.planned.endDate).sort().at(-1);
   const initialDate = first && last && first <= today && today <= last ? undefined : first;
+  const starterRow = rows.find(row => row.problem === "conflict") ?? rows[0];
+  const starterCourse = starterRow ? {
+    code: starterRow.code, section: starterRow.section, term: starterRow.term, hasConflict: starterRow.problem === "conflict",
+  } : undefined;
+  const starterPlanTerm = rows.length > 0 && rows.length <= 100 ? term ?? undefined : undefined;
 
   return (
-    <main className="mx-auto w-full max-w-7xl space-y-6 px-4 py-8">
-      <header className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold">Term Planner{term ? ` — ${termLabel(term)}` : ""}</h1>
-          <p className="text-sm text-zinc-500">
-            Plan sections here instead of in the planning sheet: every change is checked for room conflicts and capacity and compared with 25Live. Edit from the table or the week calendar.
-          </p>
+    <main className="planner-app term-planner-app">
+      <div className="workspace-main">
+        <header className="workspace-topbar">
+          <Link href="/" className="workspace-brand"><strong>ScheduleSync</strong></Link>
+          <nav aria-label="Planner navigation" className="workspace-navigation">
+            <Link href="/">Calendar</Link>
+            <Link href="/planner" aria-current="page">Term planner</Link>
+            {canUseAgent && <a href="#term-planner-agent">Assistant</a>}
+            {canEdit && <a href="#scheduling-requests">Requests</a>}
+          </nav>
+          <span className="workspace-account">{access.role === "SCHEDULER" ? "Scheduler" : access.role === "FACULTY" ? "Faculty" : access.role === "ADMIN" ? "Administrator" : "Viewer"}</span>
+        </header>
+        <div className="workspace-heading">
+          <div><h1>Term planner{term ? ` — ${termLabel(term)}` : ""}</h1><p>Edit sections, compare 25Live and review room conflicts.</p></div>
         </div>
-        <Link href="/" className="rounded border px-3 py-1 text-sm hover:bg-zinc-50">
-          ← Schedule
-        </Link>
-      </header>
-      {!canEdit && <p className="rounded bg-zinc-100 px-3 py-2 text-sm text-zinc-700">View only. Sign in as an administrator to change the plan.</p>}
-      <Planner terms={terms} term={term} rows={plannerRows} rooms={rooms} items={items} canEdit={canEdit} initialDate={initialDate} />
+        {!canEdit && <p className="notice notice-warning">View only. Scheduling staff can change this plan.</p>}
+        <div className="term-planner-workspace">
+          <section className="term-planner-content" aria-label="Term planning workspace">
+            <Planner terms={terms} term={term} rows={plannerRows} rooms={rooms} items={items} canEdit={canEdit}
+              connectedSheet={canEdit && connectedPlanInputEnabled()} initialDate={initialDate} />
+            {canEdit && <SchedulingRequests staff/>}
+          </section>
+          {canUseAgent && <aside id="term-planner-agent" className="term-planner-assistant" aria-label="Agent workspace">
+            <AgentAssistant key={term ?? "no-term"} canEdit={canEdit} canUseAgent={canUseAgent} canPlan={canEdit} canRequestReview={access.role === "FACULTY"}
+              contextTerm={term ?? undefined} starterCourse={starterCourse} starterPlanTerm={starterPlanTerm}/>
+          </aside>}
+        </div>
+      </div>
     </main>
   );
 }

@@ -1,8 +1,9 @@
 import { z } from "zod";
 import { parseTerm } from "@/lib/plan";
+import { isISODate } from "@/lib/planner-validation";
 import { Weekday } from "../bookings/schema";
 
-const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const date = z.string().refine(isISODate, "Use a valid calendar date (YYYY-MM-DD).");
 const term = z.string().transform((s, ctx) => parseTerm(s) ?? (ctx.addIssue({ code: "custom", message: 'Term must look like "2027SP" or "Spring 2027".' }), z.NEVER));
 
 export const SectionBody = z.object({
@@ -23,9 +24,10 @@ export const SectionBody = z.object({
   planNote: z.string().max(2000).nullable().optional().transform((v) => v ?? null),
   /** Only check: conflicts, capacity, and differences from 25Live. */
   dryRun: z.boolean().optional(),
-});
+}).refine((value) => value.startDate <= value.endDate, { message: "The last class day is before the first.", path: ["endDate"] });
 
-export const CopyBody = z.object({ from: term, to: term, startDate: date, endDate: date, keepRooms: z.boolean() });
+export const CopyBody = z.object({ from: term, to: term, startDate: date, endDate: date, keepRooms: z.boolean() })
+  .refine((value) => value.startDate < value.endDate, { message: "The last class day must be after the first.", path: ["endDate"] });
 
 export const ImportBody = z.object({
   term,
@@ -33,10 +35,15 @@ export const ImportBody = z.object({
   startDate: date.optional(),
   endDate: date.optional(),
   dryRun: z.boolean().optional(),
-});
+}).refine((value) => !value.startDate || !value.endDate || value.startDate <= value.endDate, { message: "The last class day is before the first.", path: ["endDate"] });
+
+export const ConnectedPlanBody = z.strictObject({
+  term, startDate: date.optional(), endDate: date.optional(),
+  previewToken: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+}).refine(value => !value.startDate || !value.endDate || value.startDate <= value.endDate, { message: "The last class day is before the first.", path: ["endDate"] });
 
 export const RequestBody = z.object({ ids: z.array(z.string()).min(1).max(500), markRequested: z.boolean().optional() });
 
 export const DeleteTermBody = z.object({ term });
 
-export const TermCalendarBody = z.object({ term, dryRun: z.boolean().optional() });
+export const TermCalendarBody = z.strictObject({ term, dryRun: z.boolean().optional(), includeRoomHolds: z.boolean().optional() });
